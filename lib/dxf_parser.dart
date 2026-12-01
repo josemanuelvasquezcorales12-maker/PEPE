@@ -351,7 +351,7 @@ class CadDocument {
         x: 60,
         y: 62,
         height: 4.2,
-        text: 'LECTOR PARA CHAVIN - MOTOR AUTOCAD v10',
+        text: 'LECTOR PARA CHAVIN - MOTOR CAMPO v11',
         hAlignMode: 1,
       ),
       CadText(
@@ -359,14 +359,7 @@ class CadDocument {
         x: 12,
         y: 22,
         height: 3.2,
-        text: 'LINEA IMPULSION Ø 150mm (TRUECOLOR + MLEADER)',
-      ),
-      CadText(
-        layerName: 'TEXTOS_COTAS',
-        x: 12,
-        y: 14,
-        height: 3.0,
-        text: 'INICIA EN GROSOR MINIMO | USA "TEXTO" O "LWT"',
+        text: 'SOLO CAPAS ACTIVAS | SOLO MODELO | GPU FLUIDO',
       ),
     ];
 
@@ -380,7 +373,10 @@ class CadDocument {
   }
 }
 
-/// Lector DXF por flujo (Streaming) en segundo plano para archivos grandes (50-300 MB)
+/// Lector DXF por flujo (Streaming) optimizado para campo:
+/// - Descarta capas apagadas/congeladas durante la lectura
+/// - Filtra estrictamente Espacio Modelo (67 = 0)
+/// - Corrige extrusión Z negativa (230 < 0)
 class DxfParser {
   static Future<CadDocument> parseFileInBackground(
     String filePath, {
@@ -441,6 +437,9 @@ class DxfParser {
     } finally {
       raf.closeSync();
     }
+
+    // Eliminar capas inactivas del mapa final para que el menú Capas muestre solo las activas
+    layers.removeWhere((name, layer) => !layer.isVisible);
 
     final bounds = _computeDocumentBounds(entities, blocks);
     return CadDocument(
@@ -553,6 +552,8 @@ class _StreamParseState {
   int? entTrueColor;
   int entLw = -1;
   String entLinetype = 'BYLAYER';
+  int entSpace = 0; // 0 = Model Space, 1 = Paper Space (Layout)
+  double extrusionZ = 1.0; // Código 230: si < 0, eje X OCS está invertido
   double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
   double x3 = 0, y3 = 0, x4 = 0, y4 = 0;
   bool hasSecondPoint = false;
@@ -563,9 +564,9 @@ class _StreamParseState {
   double constWidth = 0.0;
   double ratio = 1.0, startParam = 0.0, endParam = math.pi * 2.0;
   int flags = 0;
-  int attachmentPoint = 1; // MTEXT código 71
-  int hAlign = 0; // TEXT código 72
-  int vAlign = 0; // TEXT código 73
+  int attachmentPoint = 1;
+  int hAlign = 0;
+  int vAlign = 0;
   String text = '';
   String insertBlockName = '';
   final List<double> polyCoords = [];
@@ -582,13 +583,17 @@ class _StreamParseState {
   String mleaderText = '';
   final List<List<double>> mleaderLines = [];
   List<double> currentMleaderLine = [];
-  double? mleaderLandingX, mleaderLandingY;
 
   _StreamParseState({
     required this.layers,
     required this.blocks,
     required this.entities,
   });
+
+  bool _isLayerInactive(String name) {
+    final l = layers[name];
+    return l != null && !l.isVisible;
+  }
 
   void onPair(int code, String val) {
     if (expectingSectionName) {
@@ -702,13 +707,15 @@ class _StreamParseState {
 
   void _finishLayer() {
     if (!inLayer) return;
+    // Capa activa = color positivo (no apagada) Y bit 1 de flags = 0 (no congelada)
+    final bool active = layerColor >= 0 && (layerFlags & 1) == 0;
     layers[layerName] = CadLayer(
       name: layerName,
       aciColor: layerColor.abs(),
       trueColorRgb: layerTrueColor,
       lineweightRaw: layerLw,
       linetype: layerLinetype,
-      isVisible: layerColor >= 0 && (layerFlags & 1) == 0,
+      isVisible: active,
     );
     inLayer = false;
   }
@@ -774,6 +781,8 @@ class _StreamParseState {
     entTrueColor = null;
     entLw = -1;
     entLinetype = 'BYLAYER';
+    entSpace = 0;
+    extrusionZ = 1.0;
     x1 = 0;
     y1 = 0;
     x2 = 0;
@@ -816,8 +825,6 @@ class _StreamParseState {
     mleaderText = '';
     mleaderLines.clear();
     currentMleaderLine = [];
-    mleaderLandingX = null;
-    mleaderLandingY = null;
   }
 
   void _onEntityAttribute(int code, String val) {
@@ -838,7 +845,7 @@ class _StreamParseState {
       return;
     }
 
-    // Manejo dedicado para MLEADER / MULTILEADER
+    // Manejo limpio para MLEADER / MULTILEADER (sin unir con puntos falsos en 0,0)
     if (entityType == 'MLEADER' || entityType == 'MULTILEADER') {
       switch (code) {
         case 8:
@@ -851,6 +858,9 @@ class _StreamParseState {
         case 62:
           entColor = int.tryParse(val) ?? 256;
           break;
+        case 67:
+          entSpace = int.tryParse(val) ?? 0;
+          break;
         case 420:
           entTrueColor = int.tryParse(val);
           break;
@@ -861,6 +871,7 @@ class _StreamParseState {
           if (val == 'LEADER_LINE{') {
             inMleaderLine = true;
             currentMleaderLine = [];
+            pendingX = null;
           } else {
             mleaderText += val;
           }
@@ -872,24 +883,19 @@ class _StreamParseState {
             }
             currentMleaderLine = [];
             inMleaderLine = false;
+            pendingX = null;
           }
           break;
         case 10:
-          final v = double.tryParse(val) ?? 0.0;
           if (inMleaderLine) {
-            pendingX = v;
-          } else {
-            mleaderLandingX = v;
+            pendingX = double.tryParse(val) ?? 0.0;
           }
           break;
         case 20:
-          final v = double.tryParse(val) ?? 0.0;
           if (inMleaderLine && pendingX != null) {
             currentMleaderLine.add(pendingX!);
-            currentMleaderLine.add(v);
+            currentMleaderLine.add(double.tryParse(val) ?? 0.0);
             pendingX = null;
-          } else {
-            mleaderLandingY = v;
           }
           break;
         case 12:
@@ -921,6 +927,12 @@ class _StreamParseState {
         break;
       case 62:
         entColor = int.tryParse(val) ?? 256;
+        break;
+      case 67:
+        entSpace = int.tryParse(val) ?? 0;
+        break;
+      case 230:
+        extrusionZ = double.tryParse(val) ?? 1.0;
         break;
       case 420:
         entTrueColor = int.tryParse(val);
@@ -1050,15 +1062,35 @@ class _StreamParseState {
   }
 
   void _addBuiltEntity(CadEntity entity) {
-    if (section == 'BLOCKS' && inBlock) {
-      blockEntities.add(entity);
-    } else if (section == 'ENTITIES') {
+    // 1. En ENTITIES: descartar estrictamente todo lo que sea Paper Space (Layouts, 67 = 1)
+    if (section == 'ENTITIES' && entSpace == 1) return;
+
+    // 2. Descartar al vuelo cualquier entidad cuya capa esté apagada o congelada
+    if (section == 'ENTITIES') {
+      if (_isLayerInactive(entity.layerName)) return;
       entities.add(entity);
+    } else if (section == 'BLOCKS' && inBlock) {
+      // Dentro de bloques, la capa '0' hereda la capa del INSERT; las demás sí se filtran
+      if (entity.layerName != '0' && _isLayerInactive(entity.layerName)) return;
+      blockEntities.add(entity);
     }
   }
 
   void _emitPolyline() {
     if (polyCoords.length < 4) return;
+    final bool flipX = extrusionZ < 0.0;
+    final coords = Float64List(polyCoords.length);
+    for (int i = 0; i + 1 < polyCoords.length; i += 2) {
+      coords[i] = flipX ? -polyCoords[i] : polyCoords[i];
+      coords[i + 1] = polyCoords[i + 1];
+    }
+    Float64List? bulgesOut;
+    if (hasBulges) {
+      bulgesOut = Float64List(polyBulges.length);
+      for (int i = 0; i < polyBulges.length; i++) {
+        bulgesOut[i] = flipX ? -polyBulges[i] : polyBulges[i];
+      }
+    }
     _addBuiltEntity(
       CadPolyline(
         layerName: entLayer,
@@ -1066,8 +1098,8 @@ class _StreamParseState {
         trueColorRgb: entTrueColor,
         lineweightRaw: entLw,
         linetype: entLinetype,
-        coords: Float64List.fromList(polyCoords),
-        bulges: hasBulges ? Float64List.fromList(polyBulges) : null,
+        coords: coords,
+        bulges: bulgesOut,
         isClosed: (flags & 1) == 1,
         constWidth: constWidth,
       ),
@@ -1077,8 +1109,19 @@ class _StreamParseState {
   void _finishEntity() {
     if (entityType.isEmpty) return;
 
+    // Descarte temprano si es Layout (Paper Space) o capa apagada en ENTITIES
+    if (section == 'ENTITIES') {
+      if (entSpace == 1 || _isLayerInactive(entLayer)) {
+        entityType = '';
+        return;
+      }
+    }
+
+    final double xSign = extrusionZ < 0.0 ? -1.0 : 1.0;
+
     switch (entityType) {
       case 'LINE':
+        // LINE usa coordenadas WCS (no afectadas por 230)
         _addBuiltEntity(
           CadLine(
             layerName: entLayer,
@@ -1101,14 +1144,13 @@ class _StreamParseState {
       case 'SOLID':
       case '3DFACE':
         if (hasThirdPoint) {
-          // En DXF SOLID los vértices vienen en orden 1, 2, 4, 3 (bow-tie) -> reordenar a perimetral 1, 2, 3, 4
           final List<double> pts;
           if (hasFourthPoint && entityType == 'SOLID') {
-            pts = [x1, y1, x2, y2, x4, y4, x3, y3];
+            pts = [x1 * xSign, y1, x2 * xSign, y2, x4 * xSign, y4, x3 * xSign, y3];
           } else if (hasFourthPoint) {
             pts = [x1, y1, x2, y2, x3, y3, x4, y4];
           } else {
-            pts = [x1, y1, x2, y2, x3, y3];
+            pts = [x1 * xSign, y1, x2 * xSign, y2, x3 * xSign, y3];
           }
           _addBuiltEntity(
             CadSolid(
@@ -1131,7 +1173,7 @@ class _StreamParseState {
               trueColorRgb: entTrueColor,
               lineweightRaw: entLw,
               linetype: entLinetype,
-              cx: x1,
+              cx: x1 * xSign,
               cy: y1,
               radius: radius,
             ),
@@ -1140,6 +1182,12 @@ class _StreamParseState {
         break;
       case 'ARC':
         if (radius > 0) {
+          double sA = startAng;
+          double eA = endAng;
+          if (extrusionZ < 0.0) {
+            sA = 180.0 - endAng;
+            eA = 180.0 - startAng;
+          }
           _addBuiltEntity(
             CadArc(
               layerName: entLayer,
@@ -1147,11 +1195,11 @@ class _StreamParseState {
               trueColorRgb: entTrueColor,
               lineweightRaw: entLw,
               linetype: entLinetype,
-              cx: x1,
+              cx: x1 * xSign,
               cy: y1,
               radius: radius,
-              startAngleDeg: startAng,
-              endAngleDeg: endAng,
+              startAngleDeg: sA,
+              endAngleDeg: eA,
             ),
           );
         }
@@ -1182,16 +1230,14 @@ class _StreamParseState {
         if (cleanText.isNotEmpty) {
           int hMode = 0;
           int vMode = 0;
-          double tx = x1;
+          double tx = entityType == 'MTEXT' ? x1 : x1 * xSign;
           double ty = y1;
           double finalRot = rot;
 
           if (entityType == 'MTEXT') {
-            // Attachment point 1..9:
-            // 1=TL, 2=TC, 3=TR, 4=ML, 5=MC, 6=MR, 7=BL, 8=BC, 9=BR
             final ap = attachmentPoint.clamp(1, 9);
-            hMode = (ap - 1) % 3; // 0=Left, 1=Center, 2=Right
-            final row = (ap - 1) ~/ 3; // 0=Top, 1=Middle, 2=Bottom
+            hMode = (ap - 1) % 3;
+            final row = (ap - 1) ~/ 3;
             vMode = row == 0 ? 2 : (row == 1 ? 1 : 0);
             if (hasSecondPoint && (x2 != 0 || y2 != 0)) {
               finalRot = math.atan2(y2, x2) * 180.0 / math.pi;
@@ -1199,18 +1245,18 @@ class _StreamParseState {
           } else {
             final bool useAlignPt = (hAlign != 0 || vAlign != 0) && hasSecondPoint;
             if (useAlignPt) {
-              tx = x2;
+              tx = x2 * xSign;
               ty = y2;
             }
             if (hAlign == 1 || hAlign == 4) {
-              hMode = 1; // Center / Middle
+              hMode = 1;
             } else if (hAlign == 2) {
-              hMode = 2; // Right
+              hMode = 2;
             }
             if (vAlign == 2 || hAlign == 4) {
-              vMode = 1; // Middle
+              vMode = 1;
             } else if (vAlign == 3) {
-              vMode = 2; // Top
+              vMode = 2;
             }
           }
 
@@ -1237,12 +1283,7 @@ class _StreamParseState {
           mleaderLines.add(currentMleaderLine);
         }
         for (final line in mleaderLines) {
-          final pts = List<double>.from(line);
-          if (mleaderLandingX != null && mleaderLandingY != null) {
-            pts.add(mleaderLandingX!);
-            pts.add(mleaderLandingY!);
-          }
-          if (pts.length >= 4) {
+          if (line.length >= 4) {
             _addBuiltEntity(
               CadPolyline(
                 layerName: entLayer,
@@ -1250,28 +1291,22 @@ class _StreamParseState {
                 trueColorRgb: entTrueColor,
                 lineweightRaw: entLw,
                 linetype: entLinetype,
-                coords: Float64List.fromList(pts),
+                coords: Float64List.fromList(line),
                 isClosed: false,
               ),
             );
           }
         }
         final cleanMl = _cleanCadText(mleaderText);
-        if (cleanMl.isNotEmpty) {
-          final double tx = hasMleaderTextPos
-              ? mleaderTextX
-              : (mleaderLandingX ?? x1);
-          final double ty = hasMleaderTextPos
-              ? mleaderTextY
-              : (mleaderLandingY ?? y1);
+        if (cleanMl.isNotEmpty && hasMleaderTextPos) {
           _addBuiltEntity(
             CadText(
               layerName: entLayer,
               aciColor: entColor,
               trueColorRgb: entTrueColor,
               lineweightRaw: entLw,
-              x: tx,
-              y: ty,
+              x: mleaderTextX,
+              y: mleaderTextY,
               height: mleaderTextHeight,
               text: cleanMl,
               rotationDeg: mleaderTextRot,
@@ -1283,17 +1318,23 @@ class _StreamParseState {
         break;
       case 'INSERT':
         if (insertBlockName.isNotEmpty) {
+          final double ix = x1 * xSign;
+          final double iy = y1;
+          final double sx = extrusionZ < 0.0 ? -scaleX : scaleX;
+          final double sy = scaleY;
+          final double iRot = extrusionZ < 0.0 ? -rot : rot;
+
           final blk = blocks[insertBlockName];
-          Rect insertBounds = Rect.fromLTWH(x1 - 1, y1 - 1, 2, 2);
+          Rect insertBounds = Rect.fromLTWH(ix - 1, iy - 1, 2, 2);
           if (blk != null) {
             final lb = blk.localBounds;
-            final maxScale = math.max(scaleX.abs(), scaleY.abs());
+            final maxScale = math.max(sx.abs(), sy.abs());
             final maxR = math.max(
                   math.max((lb.left - blk.baseX).abs(), (lb.right - blk.baseX).abs()),
                   math.max((lb.top - blk.baseY).abs(), (lb.bottom - blk.baseY).abs()),
                 ) *
                 maxScale;
-            insertBounds = Rect.fromLTRB(x1 - maxR, y1 - maxR, x1 + maxR, y1 + maxR);
+            insertBounds = Rect.fromLTRB(ix - maxR, iy - maxR, ix + maxR, iy + maxR);
           }
           _addBuiltEntity(
             CadInsert(
@@ -1303,11 +1344,11 @@ class _StreamParseState {
               lineweightRaw: entLw,
               linetype: entLinetype,
               blockName: insertBlockName,
-              x: x1,
-              y: y1,
-              scaleX: scaleX,
-              scaleY: scaleY,
-              rotationDeg: rot,
+              x: ix,
+              y: iy,
+              scaleX: sx,
+              scaleY: sy,
+              rotationDeg: iRot,
               bounds: insertBounds,
             ),
           );
@@ -1315,7 +1356,6 @@ class _StreamParseState {
         break;
       case 'DIMENSION':
       case 'ACAD_TABLE':
-        // Tanto DIMENSION (*D...) como ACAD_TABLE (*T...) guardan su geometría y textos en un bloque anónimo
         if (insertBlockName.isNotEmpty && blocks.containsKey(insertBlockName)) {
           final blk = blocks[insertBlockName]!;
           _addBuiltEntity(
