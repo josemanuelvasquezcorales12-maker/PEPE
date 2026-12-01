@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'aci_colors.dart';
 import 'cad_painter.dart';
 import 'dimension_tool.dart';
@@ -43,6 +44,9 @@ class CadViewerScreen extends StatefulWidget {
 }
 
 class _CadViewerScreenState extends State<CadViewerScreen> {
+  static const MethodChannel _openFileChannel =
+      MethodChannel('lector_chavin/open_file');
+
   CadDocument _doc = CadDocument.sample();
   List<SnapCandidate> _snapCandidates = [];
   bool _isLoading = false;
@@ -107,6 +111,33 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
   void initState() {
     super.initState();
     _rebuildSnaps();
+    _setupExternalFileReceiver();
+  }
+
+  Future<void> _setupExternalFileReceiver() async {
+    _openFileChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onOpenFile' && call.arguments is Map) {
+        final args = Map<String, dynamic>.from(call.arguments as Map);
+        final path = args['path']?.toString();
+        final name = args['name']?.toString() ?? 'Plano.dwg';
+        if (path != null && path.isNotEmpty) {
+          await _loadCadFromPath(path, name, deleteSourceAfter: true);
+        }
+      }
+    });
+
+    try {
+      final initial =
+          await _openFileChannel.invokeMethod<dynamic>('getInitialFile');
+      if (initial is Map) {
+        final args = Map<String, dynamic>.from(initial);
+        final path = args['path']?.toString();
+        final name = args['name']?.toString() ?? 'Plano.dwg';
+        if (path != null && path.isNotEmpty) {
+          await _loadCadFromPath(path, name, deleteSourceAfter: true);
+        }
+      }
+    } catch (_) {}
   }
 
   void _rebuildSnaps() {
@@ -150,7 +181,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
       );
     }
     _activeSnap = snap;
-    _hoverWorldPoint = snap != null ? snap.point : _screenToWorld(adjustedScreen);
+    _hoverWorldPoint =
+        snap != null ? snap.point : _screenToWorld(adjustedScreen);
   }
 
   void _commitCurrentDimPoint() {
@@ -197,16 +229,38 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
       );
       if (result == null || result.files.single.path == null) return;
 
-      final String selectedPath = result.files.single.path!;
-      final String name = result.files.single.name;
-      final String lower = name.toLowerCase();
+      await _loadCadFromPath(
+        result.files.single.path!,
+        result.files.single.name,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('No se pudo seleccionar el plano: $e'),
+          duration: const Duration(seconds: 6),
+        ),
+      );
+    }
+  }
 
+  Future<void> _loadCadFromPath(
+    String selectedPath,
+    String name, {
+    bool deleteSourceAfter = false,
+  }) async {
+    try {
+      final String lower = name.toLowerCase();
+      if (!mounted) return;
       setState(() {
         _isLoading = true;
         _loadingLabel = lower.endsWith('.dwg')
-            ? 'Decodificando archivo binario .DWG en el celular...'
-            : 'Cargando plano CAD...';
+            ? 'Decodificando $name en el celular...'
+            : 'Cargando $name...';
       });
+
+      await Future.delayed(const Duration(milliseconds: 50));
 
       String targetDxfPath = selectedPath;
       bool isTempFile = false;
@@ -228,6 +282,12 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
 
       if (isTempFile && await file.exists()) {
         await file.delete();
+      }
+      if (deleteSourceAfter) {
+        final srcFile = File(selectedPath);
+        if (await srcFile.exists()) {
+          await srcFile.delete();
+        }
       }
 
       if (!mounted) return;
@@ -254,12 +314,12 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
   void _openDimensionSettings() {
     final unitOptions = ['m', 'cm', 'mm', ''];
     final dimColors = [
-      const Color(0xFF00E5FF), // Cian
-      const Color(0xFFFFEA00), // Amarillo
-      const Color(0xFF00E676), // Verde
-      const Color(0xFFFF5252), // Rojo
-      const Color(0xFFE040FB), // Magenta
-      const Color(0xFF1565C0), // Azul oscuro (ideal para fondo blanco)
+      const Color(0xFF00E5FF),
+      const Color(0xFFFFEA00),
+      const Color(0xFF00E676),
+      const Color(0xFFFF5252),
+      const Color(0xFFE040FB),
+      const Color(0xFF1565C0),
     ];
 
     showModalBottomSheet(
@@ -279,7 +339,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Imán de precisión (OSNAP)'),
-                subtitle: const Text('Ajusta automáticamente a puntos finales y medios'),
+                subtitle: const Text(
+                    'Ajusta automáticamente a puntos finales y medios'),
                 value: _osnapEnabled,
                 onChanged: (v) {
                   setState(() => _osnapEnabled = v);
@@ -287,7 +348,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                 },
               ),
               const SizedBox(height: 8),
-              const Text('Unidad mostrada:', style: TextStyle(fontWeight: FontWeight.w600)),
+              const Text('Unidad mostrada:',
+                  style: TextStyle(fontWeight: FontWeight.w600)),
               const SizedBox(height: 6),
               Wrap(
                 spacing: 8,
@@ -304,7 +366,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                 }).toList(),
               ),
               const SizedBox(height: 12),
-              const Text('Escala de medida:', style: TextStyle(fontWeight: FontWeight.w600)),
+              const Text('Escala de medida:',
+                  style: TextStyle(fontWeight: FontWeight.w600)),
               const SizedBox(height: 6),
               Wrap(
                 spacing: 8,
@@ -327,7 +390,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
               const SizedBox(height: 12),
               Row(
                 children: [
-                  const Text('Decimales:', style: TextStyle(fontWeight: FontWeight.w600)),
+                  const Text('Decimales:',
+                      style: TextStyle(fontWeight: FontWeight.w600)),
                   const SizedBox(width: 12),
                   SegmentedButton<int>(
                     segments: const [
@@ -345,7 +409,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                 ],
               ),
               const SizedBox(height: 14),
-              const Text('Color de cotas:', style: TextStyle(fontWeight: FontWeight.w600)),
+              const Text('Color de cotas:',
+                  style: TextStyle(fontWeight: FontWeight.w600)),
               const SizedBox(height: 8),
               Row(
                 children: dimColors.map((c) {
@@ -427,12 +492,15 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                       });
                     },
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 8),
                       decoration: BoxDecoration(
                         color: p.value,
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(
-                          color: selected ? Colors.tealAccent : Colors.grey.shade600,
+                          color: selected
+                              ? Colors.tealAccent
+                              : Colors.grey.shade600,
                           width: selected ? 2.5 : 1.0,
                         ),
                       ),
@@ -451,7 +519,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                 }).toList(),
               ),
               const SizedBox(height: 18),
-              const Text('Color personalizado (RGB)', style: TextStyle(fontWeight: FontWeight.w600)),
+              const Text('Color personalizado (RGB)',
+                  style: TextStyle(fontWeight: FontWeight.w600)),
               Row(
                 children: [
                   const SizedBox(width: 24, child: Text('R')),
@@ -558,7 +627,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                 },
               ),
               ListTile(
-                title: Text('Escala visual en pantalla: ${_lineweightScale.toStringAsFixed(1)}x'),
+                title: Text(
+                    'Escala visual en pantalla: ${_lineweightScale.toStringAsFixed(1)}x'),
                 subtitle: Slider(
                   value: _lineweightScale,
                   min: 0.5,
@@ -573,8 +643,10 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
               const Divider(),
               SegmentedButton<bool>(
                 segments: const [
-                  ButtonSegment(value: false, label: Text('Grosor del Plano (LWT)')),
-                  ButtonSegment(value: true, label: Text('Por Color (Estilo CTB)')),
+                  ButtonSegment(
+                      value: false, label: Text('Grosor del Plano (LWT)')),
+                  ButtonSegment(
+                      value: true, label: Text('Por Color (Estilo CTB)')),
                 ],
                 selected: {_useCtbMode},
                 onSelectionChanged: (sel) {
@@ -596,12 +668,29 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                     dense: true,
                     leading: CircleAvatar(
                       radius: 12,
-                      backgroundColor: resolveAciColor(aci, const Color(0xFF1E1E1E)),
+                      backgroundColor:
+                          resolveAciColor(aci, const Color(0xFF1E1E1E)),
                     ),
                     title: Text(entry.value),
                     trailing: DropdownButton<double>(
                       value: currentMm,
-                      items: [0.05, 0.09, 0.13, 0.15, 0.18, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50, 0.60, 0.70, 0.80, 1.00]
+                      items: [
+                        0.05,
+                        0.09,
+                        0.13,
+                        0.15,
+                        0.18,
+                        0.20,
+                        0.25,
+                        0.30,
+                        0.35,
+                        0.40,
+                        0.50,
+                        0.60,
+                        0.70,
+                        0.80,
+                        1.00
+                      ]
                           .map((w) => DropdownMenuItem(
                                 value: w,
                                 child: Text('${w.toStringAsFixed(2)} mm'),
@@ -645,7 +734,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                 children: [
                   Text(
                     'Capas del Plano (${layerList.length})',
-                    style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                    style: const TextStyle(
+                        fontSize: 17, fontWeight: FontWeight.bold),
                   ),
                   TextButton(
                     onPressed: () {
@@ -673,7 +763,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                       width: 18,
                       height: 18,
                       decoration: BoxDecoration(
-                        color: resolveAciColor(layer.aciColor, const Color(0xFF1E1E1E)),
+                        color: resolveAciColor(
+                            layer.aciColor, const Color(0xFF1E1E1E)),
                         shape: BoxShape.circle,
                         border: Border.all(color: Colors.white38),
                       ),
@@ -685,8 +776,11 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                     ),
                     trailing: IconButton(
                       icon: Icon(
-                        layer.isVisible ? Icons.visibility : Icons.visibility_off,
-                        color: layer.isVisible ? Colors.tealAccent : Colors.grey,
+                        layer.isVisible
+                            ? Icons.visibility
+                            : Icons.visibility_off,
+                        color:
+                            layer.isVisible ? Colors.tealAccent : Colors.grey,
                       ),
                       onPressed: () {
                         setState(() {
@@ -756,7 +850,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
               _viewportSize = Size(constraints.maxWidth, constraints.maxHeight);
               if (!_initialFitDone && !_viewportSize.isEmpty) {
                 _initialFitDone = true;
-                WidgetsBinding.instance.addPostFrameCallback((_) => _zoomExtents());
+                WidgetsBinding.instance
+                    .addPostFrameCallback((_) => _zoomExtents());
               }
               return GestureDetector(
                 onDoubleTap: _isDimensionMode ? null : _zoomExtents,
@@ -782,7 +877,9 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                   _basePan = _pan;
                 },
                 onScaleUpdate: (details) {
-                  if (_isDimensionMode && details.pointerCount == 1 && _isSingleFingerDimDrag) {
+                  if (_isDimensionMode &&
+                      details.pointerCount == 1 &&
+                      _isSingleFingerDimDrag) {
                     setState(() {
                       _updateHoverTarget(details.localFocalPoint);
                     });
@@ -790,8 +887,10 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                   }
                   _isSingleFingerDimDrag = false;
                   setState(() {
-                    final newZoom = (_baseZoom * details.scale).clamp(0.001, 5000.0);
-                    final focalDelta = details.localFocalPoint - _baseFocalPoint;
+                    final newZoom =
+                        (_baseZoom * details.scale).clamp(0.001, 5000.0);
+                    final focalDelta =
+                        details.localFocalPoint - _baseFocalPoint;
                     _pan = details.localFocalPoint -
                         (_baseFocalPoint - _basePan) * (newZoom / _baseZoom) +
                         focalDelta;
@@ -843,7 +942,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                 color: const Color(0xFF161B22).withOpacity(0.94),
                 elevation: 6,
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -857,15 +957,18 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                               segments: const [
                                 ButtonSegment(
                                   value: LinearDimMode.aligned,
-                                  label: Text('Alineada', style: TextStyle(fontSize: 11)),
+                                  label: Text('Alineada',
+                                      style: TextStyle(fontSize: 11)),
                                 ),
                                 ButtonSegment(
                                   value: LinearDimMode.horizontal,
-                                  label: Text('Horiz.', style: TextStyle(fontSize: 11)),
+                                  label: Text('Horiz.',
+                                      style: TextStyle(fontSize: 11)),
                                 ),
                                 ButtonSegment(
                                   value: LinearDimMode.vertical,
-                                  label: Text('Vert.', style: TextStyle(fontSize: 11)),
+                                  label: Text('Vert.',
+                                      style: TextStyle(fontSize: 11)),
                                 ),
                               ],
                               selected: {_activeDimMode},
@@ -880,7 +983,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                             icon: const Icon(Icons.undo, size: 20),
                             onPressed: _dimensions.isEmpty
                                 ? null
-                                : () => setState(() => _dimensions.removeLast()),
+                                : () =>
+                                    setState(() => _dimensions.removeLast()),
                           ),
                           IconButton(
                             tooltip: 'Borrar todas las cotas',
@@ -906,17 +1010,20 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                           Expanded(
                             child: Text(
                               _dimInstructionBanner,
-                              style: const TextStyle(fontSize: 11, color: Colors.tealAccent),
+                              style: const TextStyle(
+                                  fontSize: 11, color: Colors.tealAccent),
                             ),
                           ),
                           if (_dimStep > 0)
                             TextButton(
                               style: TextButton.styleFrom(
                                 visualDensity: VisualDensity.compact,
-                                padding: const EdgeInsets.symmetric(horizontal: 8),
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 8),
                               ),
                               onPressed: _cancelCurrentDimStep,
-                              child: const Text('Cancelar trazo', style: TextStyle(fontSize: 11)),
+                              child: const Text('Cancelar trazo',
+                                  style: TextStyle(fontSize: 11)),
                             ),
                         ],
                       ),
@@ -934,9 +1041,14 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                   children: [
                     const CircularProgressIndicator(color: Colors.tealAccent),
                     const SizedBox(height: 16),
-                    Text(
-                      _loadingLabel,
-                      style: const TextStyle(color: Colors.white, fontSize: 14),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24),
+                      child: Text(
+                        _loadingLabel,
+                        textAlign: TextAlign.center,
+                        style:
+                            const TextStyle(color: Colors.white, fontSize: 14),
+                      ),
                     ),
                   ],
                 ),
@@ -974,7 +1086,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                 icon: Icons.line_weight,
                 label: _showLineweights ? 'LWT: ON' : 'LWT: OFF',
                 active: _showLineweights,
-                onTap: () => setState(() => _showLineweights = !_showLineweights),
+                onTap: () =>
+                    setState(() => _showLineweights = !_showLineweights),
                 onLongPress: _openLineweightSettings,
               ),
               _BottomAction(
