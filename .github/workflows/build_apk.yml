@@ -66,8 +66,35 @@ jobs:
 
           rm -rf build-arm64 build-arm32 libredwg-0.14 libredwg.tar.xz
 
-      - name: Descargar dependencias Flutter
-        run: flutter pub get
+      - name: Descargar dependencias Flutter y actualizar compileSdk a 36
+        run: |
+          flutter pub get
+          python3 - << 'EOF'
+          import glob, json, os, re, urllib.parse
+
+          paths = set(glob.glob("android/app/build.gradle*"))
+          pub_cache = os.environ.get("PUB_CACHE") or os.path.expanduser("~/.pub-cache")
+          paths.update(glob.glob(os.path.join(pub_cache, "hosted", "*", "*", "android", "build.gradle*")))
+
+          if os.path.exists(".dart_tool/package_config.json"):
+              with open(".dart_tool/package_config.json", "r", encoding="utf-8") as f:
+                  cfg = json.load(f)
+              for pkg in cfg.get("packages", []):
+                  uri = pkg.get("rootUri", "")
+                  if uri.startswith("file://"):
+                      root = urllib.parse.unquote(urllib.parse.urlparse(uri).path)
+                      paths.update(glob.glob(os.path.join(root, "android", "build.gradle*")))
+
+          for p in sorted(paths):
+              with open(p, "r", encoding="utf-8") as f:
+                  txt = f.read()
+              new_txt = re.sub(r"(compileSdk(?:Version)?\s*=?\s*)(2\d|3[0-5]|flutter\.compileSdkVersion)\b", r"\g<1>36", txt)
+              new_txt = re.sub(r"(compileSdk(?:Version)?\s*\(\s*)(2\d|3[0-5]|flutter\.compileSdkVersion)(\s*\))", r"\g<1>36\g<3>", new_txt)
+              if new_txt != txt:
+                  print("Actualizado compileSdk -> 36 en:", p)
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(new_txt)
+          EOF
 
       - name: Compilar APK Release
         run: flutter build apk --release
