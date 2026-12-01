@@ -45,7 +45,7 @@ jobs:
           "$SRC_DIR/configure" --host=aarch64-linux-android --disable-bindings --disable-shared --enable-static
           make -j$(nproc) -C src
           "$TOOLCHAIN/bin/aarch64-linux-android24-clang" -O2 -shared -fPIC \
-            -I"$SRC_DIR/include" -I"$SRC_DIR/src" \
+            -Isrc -I. -I"$SRC_DIR/include" -I"$SRC_DIR/src" \
             ../native/dwg_bridge.c src/.libs/libredwg.a -lm \
             -o ../android/app/src/main/jniLibs/arm64-v8a/libdwg_bridge.so
           cd ..
@@ -59,7 +59,7 @@ jobs:
           "$SRC_DIR/configure" --host=arm-linux-androideabi --disable-bindings --disable-shared --enable-static
           make -j$(nproc) -C src
           "$TOOLCHAIN/bin/armv7a-linux-androideabi24-clang" -O2 -shared -fPIC \
-            -I"$SRC_DIR/include" -I"$SRC_DIR/src" \
+            -Isrc -I. -I"$SRC_DIR/include" -I"$SRC_DIR/src" \
             ../native/dwg_bridge.c src/.libs/libredwg.a -lm \
             -o ../android/app/src/main/jniLibs/armeabi-v7a/libdwg_bridge.so
           cd ..
