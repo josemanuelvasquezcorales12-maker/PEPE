@@ -7,6 +7,7 @@ import 'dxf_parser.dart';
 class CadPainter extends CustomPainter {
   final CadDocument document;
   final Color backgroundColor;
+  final Color? overrideTextColor; // Color global para todos los textos (sueltos, bloques y atributos)
   final bool showLineweights;
   final bool useCtbMode;
   final Map<int, double> ctbLineweights; // ACI -> mm
@@ -33,6 +34,7 @@ class CadPainter extends CustomPainter {
   CadPainter({
     required this.document,
     required this.backgroundColor,
+    this.overrideTextColor,
     required this.showLineweights,
     required this.useCtbMode,
     required this.ctbLineweights,
@@ -61,7 +63,6 @@ class CadPainter extends CustomPainter {
     final bgPaint = Paint()..color = backgroundColor;
     canvas.drawRect(Offset.zero & size, bgPaint);
 
-    // Rectángulo visible del mundo CAD para recortar entidades fuera de pantalla (Viewport Culling)
     final double worldLeft = -pan.dx / zoom;
     final double worldRight = (size.width - pan.dx) / zoom;
     final double worldTop = pan.dy / zoom;
@@ -87,6 +88,8 @@ class CadPainter extends CustomPainter {
         parentLayer: null,
         parentAci: null,
         parentLw: null,
+        accumScaleX: 1.0,
+        accumScaleY: 1.0,
         depth: 0,
       );
     }
@@ -144,11 +147,12 @@ class CadPainter extends CustomPainter {
       unitSuffix: dimUnitSuffix,
     );
 
+    final textColor = overrideTextColor ?? color;
     final textPainter = TextPainter(
       text: TextSpan(
         text: label,
         style: TextStyle(
-          color: color,
+          color: textColor,
           fontSize: 13.0,
           fontWeight: FontWeight.bold,
           fontFamily: 'monospace',
@@ -299,9 +303,11 @@ class CadPainter extends CustomPainter {
     String? parentLayer,
     int? parentAci,
     int? parentLw,
+    double accumScaleX = 1.0,
+    double accumScaleY = 1.0,
     int depth = 0,
   }) {
-    if (depth > 8) return; // Evitar recursión infinita en bloques anidados
+    if (depth > 8) return;
 
     final effectiveLayerName =
         (entity.layerName == '0' && parentLayer != null) ? parentLayer : entity.layerName;
@@ -317,9 +323,29 @@ class CadPainter extends CustomPainter {
 
     final Color strokeColor = resolveAciColor(resolvedAci, backgroundColor);
 
-    double strokeWidthWorld;
+    // Escala total acumulada (bloques y bloques anidados) para normalizar grosores y textos
+    final double absBlockScale = math.max(accumScaleX.abs(), accumScaleY.abs());
+    final double safeBlockScale = absBlockScale < 1e-6 ? 1.0 : absBlockScale;
+    final double effectiveZoom = zoom * safeBlockScale;
+
+    if (entity is CadText) {
+      final Color finalTextColor = overrideTextColor ?? strokeColor;
+      _drawText(
+        canvas,
+        entity,
+        finalTextColor,
+        accumScaleX: accumScaleX,
+        accumScaleY: accumScaleY,
+        effectiveZoom: effectiveZoom,
+      );
+      return;
+    }
+
+    // Cálculo de grosor normalizado: independiente de la escala del bloque
+    double strokeWidthLocal;
     if (!showLineweights) {
-      strokeWidthWorld = 1.1 / zoom;
+      // Modo mínimo uniforme (1 px real en pantalla para todo el plano y todos los bloques)
+      strokeWidthLocal = 1.0 / effectiveZoom;
     } else {
       double mm;
       if (useCtbMode) {
@@ -333,14 +359,15 @@ class CadPainter extends CustomPainter {
         }
         mm = rawLw >= 0 ? (rawLw / 100.0) : 0.25;
       }
-      final double pixelWidth = math.max(1.0, mm * 5.2 * lineweightScale);
-      strokeWidthWorld = pixelWidth / zoom;
+      // Limitamos el grosor máximo en pantalla para evitar que un trazo tape detalles
+      final double pixelWidth = (mm * 4.2 * lineweightScale).clamp(1.0, 12.0);
+      strokeWidthLocal = pixelWidth / effectiveZoom;
     }
 
     final paint = Paint()
       ..color = strokeColor
       ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeWidthWorld
+      ..strokeWidth = strokeWidthLocal
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
 
@@ -349,10 +376,10 @@ class CadPainter extends CustomPainter {
     } else if (entity is CadPolyline) {
       _drawPolyline(canvas, entity, paint);
     } else if (entity is CadCircle) {
-      if (entity.radius * zoom < 0.4) return;
+      if (entity.radius * effectiveZoom < 0.4) return;
       canvas.drawCircle(Offset(entity.cx, entity.cy), entity.radius, paint);
     } else if (entity is CadArc) {
-      if (entity.radius * zoom < 0.4) return;
+      if (entity.radius * effectiveZoom < 0.4) return;
       final rect = Rect.fromCircle(
         center: Offset(entity.cx, entity.cy),
         radius: entity.radius,
@@ -368,7 +395,7 @@ class CadPainter extends CustomPainter {
       );
     } else if (entity is CadEllipse) {
       final a = math.sqrt(entity.majorX * entity.majorX + entity.majorY * entity.majorY);
-      if (a * zoom < 0.4) return;
+      if (a * effectiveZoom < 0.4) return;
       final b = a * entity.ratio;
       final angle = math.atan2(entity.majorY, entity.majorX);
       canvas.save();
@@ -376,15 +403,16 @@ class CadPainter extends CustomPainter {
       canvas.rotate(angle);
       canvas.drawOval(Rect.fromCenter(center: Offset.zero, width: a * 2, height: b * 2), paint);
       canvas.restore();
-    } else if (entity is CadText) {
-      _drawText(canvas, entity, strokeColor);
     } else if (entity is CadInsert) {
       final block = document.blocks[entity.blockName];
       if (block != null) {
+        final double sx = entity.scaleX.abs() < 1e-6 ? 1.0 : entity.scaleX;
+        final double sy = entity.scaleY.abs() < 1e-6 ? 1.0 : entity.scaleY;
+
         canvas.save();
         canvas.translate(entity.x, entity.y);
         canvas.rotate(entity.rotationDeg * math.pi / 180.0);
-        canvas.scale(entity.scaleX, entity.scaleY);
+        canvas.scale(sx, sy);
         canvas.translate(-block.baseX, -block.baseY);
 
         for (final child in block.entities) {
@@ -395,6 +423,8 @@ class CadPainter extends CustomPainter {
             parentLayer: effectiveLayerName,
             parentAci: resolvedAci,
             parentLw: entity.lineweightRaw,
+            accumScaleX: accumScaleX * sx,
+            accumScaleY: accumScaleY * sy,
             depth: depth + 1,
           );
         }
@@ -441,22 +471,33 @@ class CadPainter extends CustomPainter {
     canvas.drawPath(path, paint);
   }
 
-  void _drawText(Canvas canvas, CadText entity, Color color) {
+  void _drawText(
+    Canvas canvas,
+    CadText entity,
+    Color color, {
+    required double accumScaleX,
+    required double accumScaleY,
+    required double effectiveZoom,
+  }) {
     if (entity.text.isEmpty) return;
-    final screenFontSize = entity.height * zoom;
+    final screenFontSize = entity.height * effectiveZoom;
     if (screenFontSize < 3.0) return;
+
+    final double safeSx = accumScaleX.abs() < 1e-6 ? 1.0 : accumScaleX;
+    final double safeSy = accumScaleY.abs() < 1e-6 ? 1.0 : accumScaleY;
 
     canvas.save();
     canvas.translate(entity.x, entity.y);
     canvas.rotate(entity.rotationDeg * math.pi / 180.0);
-    canvas.scale(1.0 / zoom, -1.0 / zoom);
+    // Cancela exactamente el zoom y la escala/espejo del bloque para que el texto sea siempre nítido y legible
+    canvas.scale(1.0 / (zoom * safeSx), -1.0 / (zoom * safeSy));
 
     final textPainter = TextPainter(
       text: TextSpan(
         text: entity.text,
         style: TextStyle(
           color: color,
-          fontSize: screenFontSize.clamp(4.0, 240.0),
+          fontSize: screenFontSize.clamp(4.0, 220.0),
           fontFamily: 'monospace',
         ),
       ),

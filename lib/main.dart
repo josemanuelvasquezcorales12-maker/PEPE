@@ -23,6 +23,18 @@ class VisorCadDwgApp extends StatelessWidget {
       title: 'Lector para Chavín',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark(useMaterial3: true).copyWith(
+        scaffoldBackgroundColor: const Color(0xFF0D1117),
+        appBarTheme: const AppBarTheme(
+          backgroundColor: Color(0xFF12171F),
+          elevation: 0,
+          scrolledUnderElevation: 0,
+        ),
+        bottomSheetTheme: const BottomSheetThemeData(
+          backgroundColor: Color(0xFF161B22),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+          ),
+        ),
         colorScheme: ColorScheme.fromSeed(
           seedColor: const Color(0xFF00BFA5),
           brightness: Brightness.dark,
@@ -49,14 +61,18 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
   CadDocument _doc = CadDocument.sample();
   bool _isLoading = false;
   String _loadingLabel = '';
+  bool _isFullscreen = false;
 
-  // Estado del color de fondo (por defecto Negro AutoCAD clásico)
+  // Color de fondo (por defecto Negro AutoCAD clásico)
   Color _backgroundColor = const Color(0xFF000000);
 
-  // Estado de grosores (LWT)
-  bool _showLineweights = true;
+  // Color único global para TODOS los textos (null = color original del plano)
+  Color? _overrideTextColor;
+
+  // Estado de grosores (por defecto OFF = mínimo uniforme para todo el plano y bloques)
+  bool _showLineweights = false;
   bool _useCtbMode = false;
-  double _lineweightScale = 1.2;
+  double _lineweightScale = 1.0;
 
   // Tabla CTB editable por color ACI (mm)
   final Map<int, double> _ctbWeights = {
@@ -269,12 +285,11 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
 
       if (!mounted) return;
       setState(() {
-        _loadingLabel = 'Paso 2/2: Procesando capas, grosores y entidades...';
+        _loadingLabel = 'Paso 2/2: Procesando capas, bloques y textos...';
       });
 
       await Future.delayed(const Duration(milliseconds: 40));
 
-      // Lectura por flujo (Streaming) en Isolate separado para no congelar la pantalla
       final parsed = await DxfParser.parseFileInBackground(
         targetDxfPath,
         fileName: name,
@@ -294,6 +309,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
       setState(() {
         _doc = parsed;
         _dimensions.clear();
+        // Cada plano nuevo abre siempre al grosor mínimo uniforme
+        _showLineweights = false;
         _cancelCurrentDimStep();
         _isLoading = false;
       });
@@ -308,6 +325,231 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
         ),
       );
     }
+  }
+
+  Widget _buildSheetHandle() {
+    return Center(
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 14),
+        width: 40,
+        height: 4,
+        decoration: BoxDecoration(
+          color: Colors.white24,
+          borderRadius: BorderRadius.circular(2),
+        ),
+      ),
+    );
+  }
+
+  void _openTextColorPicker() {
+    final presets = <MapEntry<String, Color>>[
+      const MapEntry('Rojo', Color(0xFFFF1744)),
+      const MapEntry('Negro', Color(0xFF000000)),
+      const MapEntry('Azul', Color(0xFF2979FF)),
+      const MapEntry('Blanco', Color(0xFFFFFFFF)),
+      const MapEntry('Verde', Color(0xFF00E676)),
+      const MapEntry('Amarillo', Color(0xFFFFEA00)),
+      const MapEntry('Cian', Color(0xFF00E5FF)),
+      const MapEntry('Magenta', Color(0xFFE040FB)),
+      const MapEntry('Naranja', Color(0xFFFF9100)),
+    ];
+
+    int r = (_overrideTextColor ?? const Color(0xFFFF1744)).red;
+    int g = (_overrideTextColor ?? const Color(0xFFFF1744)).green;
+    int b = (_overrideTextColor ?? const Color(0xFFFF1744)).blue;
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _buildSheetHandle(),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'Color de Textos del Plano',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                  ),
+                  if (_overrideTextColor != null)
+                    TextButton.icon(
+                      icon: const Icon(Icons.restore, size: 17),
+                      label: const Text('Original'),
+                      onPressed: () {
+                        setState(() => _overrideTextColor = null);
+                        setModalState(() {});
+                      },
+                    ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Cambia automáticamente todos los textos existentes (sueltos, MTEXT, cotas, atributos y dentro de bloques).',
+                style: TextStyle(fontSize: 12, color: Colors.white70),
+              ),
+              const SizedBox(height: 14),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () {
+                      setState(() => _overrideTextColor = null);
+                      setModalState(() {});
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF263238),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: _overrideTextColor == null
+                              ? Colors.tealAccent
+                              : Colors.white24,
+                          width: _overrideTextColor == null ? 2.2 : 1.0,
+                        ),
+                      ),
+                      child: const Text(
+                        'Original del plano',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                  ),
+                  ...presets.map((p) {
+                    final selected = _overrideTextColor != null &&
+                        _overrideTextColor!.value == p.value.value;
+                    return InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: () {
+                        setState(() => _overrideTextColor = p.value);
+                        setModalState(() {
+                          r = p.value.red;
+                          g = p.value.green;
+                          b = p.value.blue;
+                        });
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: p.value,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: selected
+                                ? Colors.tealAccent
+                                : Colors.white24,
+                            width: selected ? 2.4 : 1.0,
+                          ),
+                        ),
+                        child: Text(
+                          p.key,
+                          style: TextStyle(
+                            color: p.value.computeLuminance() > 0.45
+                                ? Colors.black
+                                : Colors.white,
+                            fontWeight: FontWeight.w700,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                    );
+                  }),
+                ],
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  const Text('Color personalizado (RGB)',
+                      style: TextStyle(fontWeight: FontWeight.w600)),
+                  const SizedBox(width: 10),
+                  if (_overrideTextColor != null)
+                    Container(
+                      width: 18,
+                      height: 18,
+                      decoration: BoxDecoration(
+                        color: _overrideTextColor,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.white54),
+                      ),
+                    ),
+                ],
+              ),
+              Row(
+                children: [
+                  const SizedBox(width: 24, child: Text('R')),
+                  Expanded(
+                    child: Slider(
+                      value: r.toDouble(),
+                      min: 0,
+                      max: 255,
+                      activeColor: Colors.redAccent,
+                      onChanged: (v) {
+                        r = v.round();
+                        final c = Color.fromARGB(255, r, g, b);
+                        setState(() => _overrideTextColor = c);
+                        setModalState(() {});
+                      },
+                    ),
+                  ),
+                  SizedBox(width: 34, child: Text('$r')),
+                ],
+              ),
+              Row(
+                children: [
+                  const SizedBox(width: 24, child: Text('G')),
+                  Expanded(
+                    child: Slider(
+                      value: g.toDouble(),
+                      min: 0,
+                      max: 255,
+                      activeColor: Colors.greenAccent,
+                      onChanged: (v) {
+                        g = v.round();
+                        final c = Color.fromARGB(255, r, g, b);
+                        setState(() => _overrideTextColor = c);
+                        setModalState(() {});
+                      },
+                    ),
+                  ),
+                  SizedBox(width: 34, child: Text('$g')),
+                ],
+              ),
+              Row(
+                children: [
+                  const SizedBox(width: 24, child: Text('B')),
+                  Expanded(
+                    child: Slider(
+                      value: b.toDouble(),
+                      min: 0,
+                      max: 255,
+                      activeColor: Colors.lightBlueAccent,
+                      onChanged: (v) {
+                        b = v.round();
+                        final c = Color.fromARGB(255, r, g, b);
+                        setState(() => _overrideTextColor = c);
+                        setModalState(() {});
+                      },
+                    ),
+                  ),
+                  SizedBox(width: 34, child: Text('$b')),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   void _openDimensionSettings() {
@@ -326,14 +568,15 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
       isScrollControlled: true,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModalState) => Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              _buildSheetHandle(),
               const Text(
                 'Ajustes de Acotado Lineal',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
@@ -461,27 +704,29 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
       isScrollControlled: true,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModalState) => Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              _buildSheetHandle(),
               const Text(
                 'Color de Fondo del Plano',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 4),
               const Text(
                 'Las líneas blancas/negras (Color 7) se invierten automáticamente para mantener el contraste.',
                 style: TextStyle(fontSize: 12, color: Colors.white70),
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 14),
               Wrap(
-                spacing: 10,
-                runSpacing: 10,
+                spacing: 8,
+                runSpacing: 8,
                 children: presets.map((p) {
                   final selected = _backgroundColor.value == p.value.value;
                   return InkWell(
+                    borderRadius: BorderRadius.circular(10),
                     onTap: () {
                       setState(() => _backgroundColor = p.value);
                       setModalState(() {
@@ -499,8 +744,8 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                         border: Border.all(
                           color: selected
                               ? Colors.tealAccent
-                              : Colors.grey.shade600,
-                          width: selected ? 2.5 : 1.0,
+                              : Colors.white24,
+                          width: selected ? 2.4 : 1.0,
                         ),
                       ),
                       child: Text(
@@ -517,7 +762,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                   );
                 }).toList(),
               ),
-              const SizedBox(height: 18),
+              const SizedBox(height: 16),
               const Text('Color personalizado (RGB)',
                   style: TextStyle(fontWeight: FontWeight.w600)),
               Row(
@@ -610,15 +855,23 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
           maxChildSize: 0.9,
           builder: (_, scrollCtrl) => ListView(
             controller: scrollCtrl,
-            padding: const EdgeInsets.all(20),
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
             children: [
+              _buildSheetHandle(),
               const Text(
                 'Control de Grosores AutoCAD (LWT / CTB)',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
               ),
+              const SizedBox(height: 4),
+              const Text(
+                'Todos los planos abren con grosor mínimo uniforme. Activa LWT para mostrar grosores proporcionales en líneas y bloques.',
+                style: TextStyle(fontSize: 12, color: Colors.white70),
+              ),
+              const SizedBox(height: 8),
               SwitchListTile(
-                title: const Text('Mostrar Grosores Reales (LWT)'),
-                subtitle: const Text('Equivale al botón LWDISPLAY de AutoCAD'),
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Activar Grosores (LWT)'),
+                subtitle: const Text('OFF = mínimo uniforme (1 px) en todo el plano'),
                 value: _showLineweights,
                 onChanged: (v) {
                   setState(() => _showLineweights = v);
@@ -626,15 +879,19 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                 },
               ),
               ListTile(
+                contentPadding: EdgeInsets.zero,
                 title: Text(
-                    'Escala visual en pantalla: ${_lineweightScale.toStringAsFixed(1)}x'),
+                    'Escala de grosor en pantalla: ${_lineweightScale.toStringAsFixed(1)}x'),
                 subtitle: Slider(
                   value: _lineweightScale,
                   min: 0.5,
-                  max: 4.0,
-                  divisions: 14,
+                  max: 3.5,
+                  divisions: 12,
                   onChanged: (v) {
-                    setState(() => _lineweightScale = v);
+                    setState(() {
+                      _lineweightScale = v;
+                      if (!_showLineweights) _showLineweights = true;
+                    });
                     setModalState(() {});
                   },
                 ),
@@ -665,8 +922,9 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                   final currentMm = _ctbWeights[aci] ?? 0.20;
                   return ListTile(
                     dense: true,
+                    contentPadding: EdgeInsets.zero,
                     leading: CircleAvatar(
-                      radius: 12,
+                      radius: 11,
                       backgroundColor:
                           resolveAciColor(aci, const Color(0xFF1E1E1E)),
                     ),
@@ -706,10 +964,10 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                 }),
               ] else
                 const Padding(
-                  padding: EdgeInsets.only(top: 8),
+                  padding: EdgeInsets.only(top: 6),
                   child: Text(
-                    'Leyendo los grosores asignados por capa o por objeto directamente desde el archivo DWG/DXF.',
-                    style: TextStyle(color: Colors.white70),
+                    'Los bloques respetan la misma escala de grosor que el resto del plano sin deformarse.',
+                    style: TextStyle(color: Colors.white70, fontSize: 12),
                   ),
                 ),
             ],
@@ -726,8 +984,10 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModalState) => Column(
           children: [
+            const SizedBox(height: 10),
+            _buildSheetHandle(),
             Padding(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
@@ -810,35 +1070,53 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(_doc.fileName, style: const TextStyle(fontSize: 15)),
-            Text(
-              'Lector para Chavín | ${_doc.entities.length} obj | LWT: ${_showLineweights ? "ON" : "OFF"}',
-              style: const TextStyle(fontSize: 11, color: Colors.white70),
+      appBar: _isFullscreen
+          ? null
+          : AppBar(
+              toolbarHeight: 54,
+              titleSpacing: 14,
+              title: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _doc.fileName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Text(
+                    'Lector para Chavín · ${_doc.entities.length} obj · ${_showLineweights ? (_useCtbMode ? "CTB ${_lineweightScale.toStringAsFixed(1)}x" : "LWT ${_lineweightScale.toStringAsFixed(1)}x") : "Grosor mínimo"}',
+                    style: const TextStyle(fontSize: 11, color: Colors.white60),
+                  ),
+                ],
+              ),
+              actions: [
+                IconButton(
+                  tooltip: 'Pantalla completa',
+                  icon: const Icon(Icons.fullscreen, size: 22),
+                  onPressed: () => setState(() => _isFullscreen = true),
+                ),
+                IconButton(
+                  tooltip: 'Cargar plano demo',
+                  icon: const Icon(Icons.architecture, size: 21),
+                  onPressed: () {
+                    setState(() {
+                      _doc = CadDocument.sample();
+                      _showLineweights = false;
+                    });
+                    _zoomExtents();
+                  },
+                ),
+                IconButton(
+                  tooltip: 'Abrir archivo DWG o DXF',
+                  icon: const Icon(Icons.folder_open, size: 21),
+                  onPressed: _isLoading ? null : _openCadFile,
+                ),
+              ],
             ),
-          ],
-        ),
-        actions: [
-          IconButton(
-            tooltip: 'Cargar plano demo',
-            icon: const Icon(Icons.architecture),
-            onPressed: () {
-              setState(() {
-                _doc = CadDocument.sample();
-              });
-              _zoomExtents();
-            },
-          ),
-          IconButton(
-            tooltip: 'Abrir archivo DWG o DXF',
-            icon: const Icon(Icons.folder_open),
-            onPressed: _isLoading ? null : _openCadFile,
-          ),
-        ],
-      ),
       body: Stack(
         children: [
           LayoutBuilder(
@@ -906,6 +1184,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                   painter: CadPainter(
                     document: _doc,
                     backgroundColor: _backgroundColor,
+                    overrideTextColor: _overrideTextColor,
                     showLineweights: _showLineweights,
                     useCtbMode: _useCtbMode,
                     ctbLineweights: _ctbWeights,
@@ -929,102 +1208,160 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
               );
             },
           ),
+          // Indicadores flotantes discretos cuando hay filtros activos
+          if (!_isDimensionMode &&
+              !_isFullscreen &&
+              (_overrideTextColor != null || _showLineweights))
+            Positioned(
+              top: 10,
+              left: 10,
+              child: Wrap(
+                spacing: 6,
+                children: [
+                  if (_overrideTextColor != null)
+                    _StatusPill(
+                      label: 'Texto unificado',
+                      dotColor: _overrideTextColor!,
+                      onTap: _openTextColorPicker,
+                      onClear: () => setState(() => _overrideTextColor = null),
+                    ),
+                  if (_showLineweights)
+                    _StatusPill(
+                      label: _useCtbMode
+                          ? 'CTB ${_lineweightScale.toStringAsFixed(1)}x'
+                          : 'LWT ${_lineweightScale.toStringAsFixed(1)}x',
+                      dotColor: Colors.tealAccent,
+                      onTap: _openLineweightSettings,
+                      onClear: () => setState(() => _showLineweights = false),
+                    ),
+                ],
+              ),
+            ),
+          // Botón flotante para salir de pantalla completa
+          if (_isFullscreen)
+            Positioned(
+              top: MediaQuery.of(context).padding.top + 10,
+              right: 12,
+              child: Material(
+                color: const Color(0xFF161B22).withOpacity(0.88),
+                borderRadius: BorderRadius.circular(24),
+                elevation: 4,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(24),
+                  onTap: () => setState(() => _isFullscreen = false),
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.fullscreen_exit,
+                            size: 18, color: Colors.tealAccent),
+                        SizedBox(width: 5),
+                        Text('Mostrar menú',
+                            style:
+                                TextStyle(fontSize: 12, color: Colors.white)),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
           if (_isDimensionMode)
             Positioned(
               top: 10,
               left: 10,
               right: 10,
-              child: Card(
-                color: const Color(0xFF161B22).withOpacity(0.94),
-                elevation: 6,
-                child: Padding(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: SegmentedButton<LinearDimMode>(
-                              style: const ButtonStyle(
-                                visualDensity: VisualDensity.compact,
+              child: Container(
+                decoration: BoxDecoration(
+                  color: const Color(0xFF161B22).withOpacity(0.95),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: Colors.white12),
+                ),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: SegmentedButton<LinearDimMode>(
+                            style: const ButtonStyle(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            segments: const [
+                              ButtonSegment(
+                                value: LinearDimMode.aligned,
+                                label: Text('Alineada',
+                                    style: TextStyle(fontSize: 11)),
                               ),
-                              segments: const [
-                                ButtonSegment(
-                                  value: LinearDimMode.aligned,
-                                  label: Text('Alineada',
-                                      style: TextStyle(fontSize: 11)),
-                                ),
-                                ButtonSegment(
-                                  value: LinearDimMode.horizontal,
-                                  label: Text('Horiz.',
-                                      style: TextStyle(fontSize: 11)),
-                                ),
-                                ButtonSegment(
-                                  value: LinearDimMode.vertical,
-                                  label: Text('Vert.',
-                                      style: TextStyle(fontSize: 11)),
-                                ),
-                              ],
-                              selected: {_activeDimMode},
-                              onSelectionChanged: (sel) {
-                                setState(() => _activeDimMode = sel.first);
-                              },
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          IconButton(
-                            tooltip: 'Deshacer última cota',
-                            icon: const Icon(Icons.undo, size: 20),
-                            onPressed: _dimensions.isEmpty
-                                ? null
-                                : () =>
-                                    setState(() => _dimensions.removeLast()),
-                          ),
-                          IconButton(
-                            tooltip: 'Borrar todas las cotas',
-                            icon: const Icon(Icons.delete_sweep, size: 20),
-                            onPressed: _dimensions.isEmpty
-                                ? null
-                                : () => setState(() {
-                                      _dimensions.clear();
-                                      _cancelCurrentDimStep();
-                                    }),
-                          ),
-                          IconButton(
-                            tooltip: 'Ajustes de unidades y escala',
-                            icon: const Icon(Icons.settings, size: 20),
-                            onPressed: _openDimensionSettings,
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Expanded(
-                            child: Text(
-                              _dimInstructionBanner,
-                              style: const TextStyle(
-                                  fontSize: 11, color: Colors.tealAccent),
-                            ),
-                          ),
-                          if (_dimStep > 0)
-                            TextButton(
-                              style: TextButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                                padding:
-                                    const EdgeInsets.symmetric(horizontal: 8),
+                              ButtonSegment(
+                                value: LinearDimMode.horizontal,
+                                label: Text('Horiz.',
+                                    style: TextStyle(fontSize: 11)),
                               ),
-                              onPressed: _cancelCurrentDimStep,
-                              child: const Text('Cancelar trazo',
-                                  style: TextStyle(fontSize: 11)),
+                              ButtonSegment(
+                                value: LinearDimMode.vertical,
+                                label: Text('Vert.',
+                                    style: TextStyle(fontSize: 11)),
+                              ),
+                            ],
+                            selected: {_activeDimMode},
+                            onSelectionChanged: (sel) {
+                              setState(() => _activeDimMode = sel.first);
+                            },
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        IconButton(
+                          tooltip: 'Deshacer última cota',
+                          icon: const Icon(Icons.undo, size: 20),
+                          onPressed: _dimensions.isEmpty
+                              ? null
+                              : () => setState(() => _dimensions.removeLast()),
+                        ),
+                        IconButton(
+                          tooltip: 'Borrar todas las cotas',
+                          icon: const Icon(Icons.delete_sweep, size: 20),
+                          onPressed: _dimensions.isEmpty
+                              ? null
+                              : () => setState(() {
+                                    _dimensions.clear();
+                                    _cancelCurrentDimStep();
+                                  }),
+                        ),
+                        IconButton(
+                          tooltip: 'Ajustes de unidades y escala',
+                          icon: const Icon(Icons.settings, size: 20),
+                          onPressed: _openDimensionSettings,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            _dimInstructionBanner,
+                            style: const TextStyle(
+                                fontSize: 11, color: Colors.tealAccent),
+                          ),
+                        ),
+                        if (_dimStep > 0)
+                          TextButton(
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 8),
                             ),
-                        ],
-                      ),
-                    ],
-                  ),
+                            onPressed: _cancelCurrentDimStep,
+                            child: const Text('Cancelar trazo',
+                                style: TextStyle(fontSize: 11)),
+                          ),
+                      ],
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -1032,77 +1369,178 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
             Container(
               color: Colors.black87,
               child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const CircularProgressIndicator(color: Colors.tealAccent),
-                    const SizedBox(height: 16),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 24),
-                      child: Text(
+                child: Container(
+                  margin: const EdgeInsets.symmetric(horizontal: 28),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 24, vertical: 22),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF161B22),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: Colors.white12),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const CircularProgressIndicator(
+                          color: Colors.tealAccent),
+                      const SizedBox(height: 16),
+                      Text(
                         _loadingLabel,
                         textAlign: TextAlign.center,
                         style:
-                            const TextStyle(color: Colors.white, fontSize: 14),
+                            const TextStyle(color: Colors.white, fontSize: 13.5),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
         ],
       ),
-      bottomNavigationBar: SafeArea(
-        child: Container(
-          color: const Color(0xFF161B22),
-          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
-            children: [
-              _BottomAction(
-                icon: Icons.straighten,
-                label: 'Acotar',
-                active: _isDimensionMode,
-                onTap: () {
-                  setState(() {
-                    _isDimensionMode = !_isDimensionMode;
-                    if (!_isDimensionMode) {
-                      _cancelCurrentDimStep();
-                    }
-                  });
-                },
-                onLongPress: _openDimensionSettings,
+      bottomNavigationBar: _isFullscreen
+          ? null
+          : SafeArea(
+              child: Container(
+                decoration: const BoxDecoration(
+                  color: Color(0xFF12171F),
+                  border: Border(top: BorderSide(color: Colors.white12)),
+                ),
+                padding:
+                    const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minWidth: MediaQuery.of(context).size.width - 12,
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        _BottomAction(
+                          icon: Icons.straighten,
+                          label: 'Acotar',
+                          active: _isDimensionMode,
+                          onTap: () {
+                            setState(() {
+                              _isDimensionMode = !_isDimensionMode;
+                              if (!_isDimensionMode) {
+                                _cancelCurrentDimStep();
+                              }
+                            });
+                          },
+                          onLongPress: _openDimensionSettings,
+                        ),
+                        _BottomAction(
+                          icon: Icons.palette_outlined,
+                          label: 'Fondo',
+                          onTap: _openBackgroundPicker,
+                        ),
+                        _BottomAction(
+                          icon: Icons.text_fields,
+                          label: 'Texto',
+                          active: _overrideTextColor != null,
+                          badgeColor: _overrideTextColor,
+                          onTap: _openTextColorPicker,
+                        ),
+                        _BottomAction(
+                          icon: Icons.line_weight,
+                          label: _showLineweights ? 'LWT: ON' : 'LWT: OFF',
+                          active: _showLineweights,
+                          onTap: () => setState(
+                              () => _showLineweights = !_showLineweights),
+                          onLongPress: _openLineweightSettings,
+                        ),
+                        _BottomAction(
+                          icon: Icons.tune,
+                          label: 'Plumillas',
+                          onTap: _openLineweightSettings,
+                        ),
+                        _BottomAction(
+                          icon: Icons.layers_outlined,
+                          label: 'Capas',
+                          onTap: _openLayersSheet,
+                        ),
+                        _BottomAction(
+                          icon: Icons.fit_screen,
+                          label: 'Encuadrar',
+                          onTap: _zoomExtents,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               ),
-              _BottomAction(
-                icon: Icons.palette_outlined,
-                label: 'Fondo',
-                onTap: _openBackgroundPicker,
+            ),
+    );
+  }
+}
+
+class _StatusPill extends StatelessWidget {
+  final String label;
+  final Color dotColor;
+  final VoidCallback onTap;
+  final VoidCallback onClear;
+
+  const _StatusPill({
+    required this.label,
+    required this.dotColor,
+    required this.onTap,
+    required this.onClear,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: const Color(0xFF161B22).withOpacity(0.90),
+      borderRadius: BorderRadius.circular(20),
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: Colors.white12),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            InkWell(
+              borderRadius: const BorderRadius.horizontal(
+                left: Radius.circular(20),
               ),
-              _BottomAction(
-                icon: Icons.line_weight,
-                label: _showLineweights ? 'LWT: ON' : 'LWT: OFF',
-                active: _showLineweights,
-                onTap: () =>
-                    setState(() => _showLineweights = !_showLineweights),
-                onLongPress: _openLineweightSettings,
+              onTap: onTap,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(10, 5, 6, 5),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        color: dotColor,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.white54, width: 0.8),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      label,
+                      style:
+                          const TextStyle(fontSize: 11, color: Colors.white),
+                    ),
+                  ],
+                ),
               ),
-              _BottomAction(
-                icon: Icons.tune,
-                label: 'Plumillas',
-                onTap: _openLineweightSettings,
+            ),
+            InkWell(
+              borderRadius: const BorderRadius.horizontal(
+                right: Radius.circular(20),
               ),
-              _BottomAction(
-                icon: Icons.layers_outlined,
-                label: 'Capas',
-                onTap: _openLayersSheet,
+              onTap: onClear,
+              child: const Padding(
+                padding: EdgeInsets.fromLTRB(4, 5, 8, 5),
+                child: Icon(Icons.close, size: 13, color: Colors.white60),
               ),
-              _BottomAction(
-                icon: Icons.fit_screen,
-                label: 'Encuadrar',
-                onTap: _zoomExtents,
-              ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
@@ -1115,6 +1553,7 @@ class _BottomAction extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
   final bool active;
+  final Color? badgeColor;
 
   const _BottomAction({
     required this.icon,
@@ -1122,23 +1561,55 @@ class _BottomAction extends StatelessWidget {
     required this.onTap,
     this.onLongPress,
     this.active = false,
+    this.badgeColor,
   });
 
   @override
   Widget build(BuildContext context) {
-    final color = active ? Colors.tealAccent : Colors.white;
+    final color = active ? Colors.tealAccent : Colors.white.withOpacity(0.88);
     return InkWell(
       onTap: onTap,
       onLongPress: onLongPress,
-      borderRadius: BorderRadius.circular(8),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+      borderRadius: BorderRadius.circular(12),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+        decoration: BoxDecoration(
+          color: active ? Colors.tealAccent.withOpacity(0.14) : Colors.transparent,
+          borderRadius: BorderRadius.circular(12),
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, color: color, size: 21),
+            Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Icon(icon, color: color, size: 20),
+                if (badgeColor != null)
+                  Positioned(
+                    right: -4,
+                    top: -2,
+                    child: Container(
+                      width: 9,
+                      height: 9,
+                      decoration: BoxDecoration(
+                        color: badgeColor,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.white, width: 1.2),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
             const SizedBox(height: 3),
-            Text(label, style: TextStyle(color: color, fontSize: 10.5)),
+            Text(
+              label,
+              style: TextStyle(
+                color: color,
+                fontSize: 10.5,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+              ),
+            ),
           ],
         ),
       ),

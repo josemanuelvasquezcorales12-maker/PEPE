@@ -157,13 +157,14 @@ class CadText extends CadEntity {
     required this.text,
     this.rotationDeg = 0.0,
   }) : super(
-          bounds: Rect.fromLTWH(
-            x - height,
-            y - height,
-            math.max(text.length * height * 0.7, height * 2),
-            height * 2.5,
-          ),
+          bounds: _calcBounds(x, y, height, text),
         );
+
+  static Rect _calcBounds(double x, double y, double height, String text) {
+    final h = height > 0 ? height : 2.5;
+    final span = math.max(text.length * h * 0.85, h * 3.0);
+    return Rect.fromLTRB(x - span, y - span, x + span, y + span);
+  }
 }
 
 class CadInsert extends CadEntity {
@@ -240,6 +241,22 @@ class CadDocument {
       'TEXTOS_COTAS': CadLayer(name: 'TEXTOS_COTAS', aciColor: 3, lineweightRaw: 18),
     };
 
+    final blocks = <String, CadBlock>{
+      'BLOQUE_ETIQUETA_VALVULA': CadBlock(
+        name: 'BLOQUE_ETIQUETA_VALVULA',
+        entities: [
+          CadCircle(layerName: 'ACCESORIOS_VALVULAS', cx: 0, cy: 0, radius: 0.9),
+          CadText(
+            layerName: 'ACCESORIOS_VALVULAS',
+            x: -0.5,
+            y: 1.1,
+            height: 0.32,
+            text: 'VC-01 (BLOQUE)',
+          ),
+        ],
+      ),
+    };
+
     final entities = <CadEntity>[
       CadPolyline(
         layerName: 'MUROS_ESTRUCTURA',
@@ -262,7 +279,16 @@ class CadDocument {
         coords: Float64List.fromList([32, 33, 44, 47, 44, 33, 32, 47]),
         isClosed: true,
       ),
-      CadCircle(layerName: 'ACCESORIOS_VALVULAS', cx: 38, cy: 40, radius: 9),
+      // Bloque con escala 10x para verificar normalización de grosores en bloques
+      CadInsert(
+        layerName: 'ACCESORIOS_VALVULAS',
+        blockName: 'BLOQUE_ETIQUETA_VALVULA',
+        x: 38,
+        y: 40,
+        scaleX: 10.0,
+        scaleY: 10.0,
+        bounds: const Rect.fromLTRB(20, 20, 65, 65),
+      ),
       CadArc(
         layerName: 'ACCESORIOS_VALVULAS',
         cx: 60,
@@ -283,21 +309,21 @@ class CadDocument {
         x: 12,
         y: 22,
         height: 3.5,
-        text: 'LINEA IMPULSION DN 150mm (GROSOR 0.40mm)',
+        text: 'LINEA IMPULSION Ø 150mm (GROSOR NORMALIZADO)',
       ),
       CadText(
         layerName: 'TEXTOS_COTAS',
         x: 12,
         y: 14,
         height: 3.2,
-        text: 'PULSA "ACOTAR" PARA MEDIR LONGITUDES',
+        text: 'INICIA EN GROSOR MINIMO | USA "TEXTO" O "LWT"',
       ),
     ];
 
     return CadDocument(
       fileName: 'Plano_Demo_Chavin.dwg',
       layers: layers,
-      blocks: const {},
+      blocks: blocks,
       entities: entities,
       bounds: const Rect.fromLTRB(-15, -18, 138, 95),
     );
@@ -380,7 +406,6 @@ class DxfParser {
     List<CadEntity> entities,
     Map<String, CadBlock> blocks,
   ) {
-    // Calcular límites usando percentiles/rango robusto para evitar puntos atípicos en (0,0) o infinito
     final xs = <double>[];
     final ys = <double>[];
 
@@ -390,11 +415,15 @@ class DxfParser {
         final blk = blocks[e.blockName];
         if (blk != null) {
           final lb = blk.localBounds;
+          final xA = e.x + (lb.left - blk.baseX) * e.scaleX;
+          final xB = e.x + (lb.right - blk.baseX) * e.scaleX;
+          final yA = e.y + (lb.top - blk.baseY) * e.scaleY;
+          final yB = e.y + (lb.bottom - blk.baseY) * e.scaleY;
           r = Rect.fromLTRB(
-            e.x + (lb.left - blk.baseX) * e.scaleX,
-            e.y + (lb.top - blk.baseY) * e.scaleY,
-            e.x + (lb.right - blk.baseX) * e.scaleX,
-            e.y + (lb.bottom - blk.baseY) * e.scaleY,
+            math.min(xA, xB),
+            math.min(yA, yB),
+            math.max(xA, xB),
+            math.max(yA, yB),
           );
         } else {
           r = Rect.fromLTWH(e.x, e.y, 0.1, 0.1);
@@ -417,7 +446,6 @@ class DxfParser {
     xs.sort();
     ys.sort();
 
-    // Si hay algún punto aislado en (0,0) lejos de coordenadas UTM, recortar extremos 0.5%
     int lowIdx = 0;
     int highIdx = xs.length - 1;
     if (xs.length > 200) {
@@ -451,31 +479,31 @@ class _StreamParseState {
   String section = '';
   bool expectingSectionName = false;
 
-  // Estado de capa en curso
   bool inLayer = false;
   String layerName = '0';
   int layerColor = 7;
   int layerLw = -3;
   int layerFlags = 0;
 
-  // Estado de bloque en curso
   bool inBlock = false;
   String blockName = '';
   double blockBaseX = 0.0;
   double blockBaseY = 0.0;
   List<CadEntity> blockEntities = [];
 
-  // Estado de entidad en curso
   String entityType = '';
   bool inClassicPolyline = false;
   String entLayer = '0';
   int entColor = 256;
   int entLw = -1;
   double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+  bool hasSecondPoint = false;
   double radius = 0, startAng = 0, endAng = 360;
   double height = 2.5, rot = 0, scaleX = 1.0, scaleY = 1.0;
   double ratio = 1.0, startParam = 0.0, endParam = math.pi * 2.0;
   int flags = 0;
+  int hAlign = 0;
+  int vAlign = 0;
   String text = '';
   String insertBlockName = '';
   final List<double> polyCoords = [];
@@ -552,7 +580,6 @@ class _StreamParseState {
       return;
     }
 
-    // Atributos de sección activa (ignoramos HEADER, CLASSES, OBJECTS, THUMBNAILIMAGE)
     if (section == 'TABLES' && inLayer) {
       switch (code) {
         case 2:
@@ -640,7 +667,6 @@ class _StreamParseState {
         entityType = '';
         return;
       } else {
-        // Fin inesperado sin SEQEND
         _emitPolyline();
         inClassicPolyline = false;
       }
@@ -667,6 +693,7 @@ class _StreamParseState {
     y1 = 0;
     x2 = 0;
     y2 = 0;
+    hasSecondPoint = false;
     radius = 0;
     startAng = 0;
     endAng = 360;
@@ -678,6 +705,8 @@ class _StreamParseState {
     startParam = 0.0;
     endParam = math.pi * 2.0;
     flags = 0;
+    hAlign = 0;
+    vAlign = 0;
     text = '';
     insertBlockName = '';
     polyCoords.clear();
@@ -748,9 +777,11 @@ class _StreamParseState {
         break;
       case 11:
         x2 = double.tryParse(val) ?? 0.0;
+        hasSecondPoint = true;
         break;
       case 21:
         y2 = double.tryParse(val) ?? 0.0;
+        hasSecondPoint = true;
         break;
       case 40:
         radius = double.tryParse(val) ?? 0.0;
@@ -771,6 +802,12 @@ class _StreamParseState {
       case 70:
         flags = int.tryParse(val) ?? 0;
         break;
+      case 72:
+        hAlign = int.tryParse(val) ?? 0;
+        break;
+      case 73:
+        vAlign = int.tryParse(val) ?? 0;
+        break;
       case 1:
       case 3:
         text += val;
@@ -779,6 +816,24 @@ class _StreamParseState {
         insertBlockName = val;
         break;
     }
+  }
+
+  String _cleanCadText(String raw) {
+    return raw
+        .replaceAll(r'\P', '\n')
+        .replaceAll(r'\~', ' ')
+        .replaceAll(RegExp(r'\\[CcFfHhWwQqTtAap][^;]*;'), '')
+        .replaceAll(RegExp(r'\\S([^;^#]*)[/^#]([^;]*);'), r'$1/$2')
+        .replaceAll(RegExp(r'\\[LlOoKk]'), '')
+        .replaceAll('{', '')
+        .replaceAll('}', '')
+        .replaceAll('%%c', 'Ø')
+        .replaceAll('%%C', 'Ø')
+        .replaceAll('%%d', '°')
+        .replaceAll('%%D', '°')
+        .replaceAll('%%p', '±')
+        .replaceAll('%%P', '±')
+        .trim();
   }
 
   void _addBuiltEntity(CadEntity entity) {
@@ -872,22 +927,28 @@ class _StreamParseState {
         break;
       case 'TEXT':
       case 'MTEXT':
-        final cleanText = text
-            .replaceAll(r'\P', ' ')
-            .replaceAll(RegExp(r'\{\\[^;]+;'), '')
-            .replaceAll('}', '')
-            .trim();
+      case 'ATTRIB':
+        if (entityType == 'ATTRIB' && (flags & 1) != 0) break;
+        final cleanText = _cleanCadText(text);
         if (cleanText.isNotEmpty) {
+          final bool useAlignPt =
+              entityType != 'MTEXT' && (hAlign != 0 || vAlign != 0) && hasSecondPoint;
+          final double tx = useAlignPt ? x2 : x1;
+          final double ty = useAlignPt ? y2 : y1;
+          double finalRot = rot;
+          if (entityType == 'MTEXT' && hasSecondPoint && (x2 != 0 || y2 != 0)) {
+            finalRot = math.atan2(y2, x2) * 180.0 / math.pi;
+          }
           _addBuiltEntity(
             CadText(
               layerName: entLayer,
               aciColor: entColor,
               lineweightRaw: entLw,
-              x: x1,
-              y: y1,
+              x: tx,
+              y: ty,
               height: height,
               text: cleanText,
-              rotationDeg: rot,
+              rotationDeg: finalRot,
             ),
           );
         }
@@ -918,6 +979,25 @@ class _StreamParseState {
               scaleY: scaleY,
               rotationDeg: rot,
               bounds: insertBounds,
+            ),
+          );
+        }
+        break;
+      case 'DIMENSION':
+        if (insertBlockName.isNotEmpty && blocks.containsKey(insertBlockName)) {
+          final blk = blocks[insertBlockName]!;
+          _addBuiltEntity(
+            CadInsert(
+              layerName: entLayer,
+              aciColor: entColor,
+              lineweightRaw: entLw,
+              blockName: insertBlockName,
+              x: 0.0,
+              y: 0.0,
+              scaleX: 1.0,
+              scaleY: 1.0,
+              rotationDeg: 0.0,
+              bounds: blk.localBounds,
             ),
           );
         }
