@@ -1,0 +1,22 @@
+name: visor_cad_dwg
+description: Lector para Chavín - Visor CAD móvil que abre archivos .dwg y .dxf directamente, manteniendo grosores AutoCAD (LWT/CTB), color de fondo personalizable y acotado lineal.
+publish_to: 'none'
+version: 3.0.0+3
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  file_picker: ^8.0.0
+  path_provider: ^2.1.2
+  ffi: ^2.1.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+
+flutter:
+  uses-material-design: true
