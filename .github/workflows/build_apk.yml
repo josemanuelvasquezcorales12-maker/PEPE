@@ -1,0 +1,79 @@
+name: Compilar APK Lector para Chavin
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-dwg-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar código del proyecto
+        uses: actions/checkout@v4
+
+      - name: Instalar Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Generar estructura nativa Android
+        run: |
+          flutter create . --platforms=android --project-name visor_cad_dwg
+          sed -i 's/android:label="visor_cad_dwg"/android:label="Lector para Chavín"/' android/app/src/main/AndroidManifest.xml
+
+      - name: Compilar LibreDWG + Puente Nativo (.so) para Android
+        run: |
+          set -e
+          NDK_DIR=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
+          echo "Usando Android NDK: $NDK_DIR"
+
+          curl -L -o libredwg.tar.xz https://github.com/LibreDWG/libredwg/releases/download/0.14/libredwg-0.14.tar.xz
+          tar -xf libredwg.tar.xz
+          SRC_DIR=$(pwd)/libredwg-0.14
+
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p android/app/src/main/jniLibs/armeabi-v7a
+
+          # 1. Compilar para arm64-v8a (celulares Android modernos 64-bit)
+          mkdir -p build-arm64 && cd build-arm64
+          CC="$TOOLCHAIN/bin/aarch64-linux-android24-clang" \
+          AR="$TOOLCHAIN/bin/llvm-ar" \
+          RANLIB="$TOOLCHAIN/bin/llvm-ranlib" \
+          CFLAGS="-O2 -fPIC" \
+          "$SRC_DIR/configure" --host=aarch64-linux-android --disable-bindings --disable-shared --enable-static
+          make -j$(nproc) -C src
+          "$TOOLCHAIN/bin/aarch64-linux-android24-clang" -O2 -shared -fPIC \
+            -I"$SRC_DIR/include" -I"$SRC_DIR/src" \
+            ../native/dwg_bridge.c src/.libs/libredwg.a -lm \
+            -o ../android/app/src/main/jniLibs/arm64-v8a/libdwg_bridge.so
+          cd ..
+
+          # 2. Compilar para armeabi-v7a (celulares Android 32-bit)
+          mkdir -p build-arm32 && cd build-arm32
+          CC="$TOOLCHAIN/bin/armv7a-linux-androideabi24-clang" \
+          AR="$TOOLCHAIN/bin/llvm-ar" \
+          RANLIB="$TOOLCHAIN/bin/llvm-ranlib" \
+          CFLAGS="-O2 -fPIC" \
+          "$SRC_DIR/configure" --host=arm-linux-androideabi --disable-bindings --disable-shared --enable-static
+          make -j$(nproc) -C src
+          "$TOOLCHAIN/bin/armv7a-linux-androideabi24-clang" -O2 -shared -fPIC \
+            -I"$SRC_DIR/include" -I"$SRC_DIR/src" \
+            ../native/dwg_bridge.c src/.libs/libredwg.a -lm \
+            -o ../android/app/src/main/jniLibs/armeabi-v7a/libdwg_bridge.so
+          cd ..
+
+          rm -rf build-arm64 build-arm32 libredwg-0.14 libredwg.tar.xz
+
+      - name: Descargar dependencias Flutter
+        run: flutter pub get
+
+      - name: Compilar APK Release
+        run: flutter build apk --release
+
+      - name: Subir APK instalable
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lector-Para-Chavin-APK-v3
+          path: build/app/outputs/flutter-apk/app-release.apk
