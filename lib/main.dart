@@ -9,6 +9,7 @@ import 'cad_painter.dart';
 import 'dimension_tool.dart';
 import 'dwg_native.dart';
 import 'dxf_parser.dart';
+import 'recent_plans.dart';
 import 'splash_screen.dart';
 
 void main() {
@@ -63,6 +64,9 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
   CadGpuSnapshot? _gpuSnapshot;
   Timer? _snapshotDebounce;
   int _snapshotTicket = 0;
+
+  // Historial de planos recientes
+  List<RecentPlanEntry> _recentPlans = [];
 
   bool _isLoading = false;
   String _loadingLabel = '';
@@ -129,6 +133,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
   @override
   void initState() {
     super.initState();
+    _loadRecentPlans();
     _setupExternalFileReceiver();
   }
 
@@ -137,6 +142,14 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
     _snapshotDebounce?.cancel();
     _gpuSnapshot?.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadRecentPlans() async {
+    final list = await RecentPlansManager.loadAll();
+    if (!mounted) return;
+    setState(() {
+      _recentPlans = list;
+    });
   }
 
   /// Regenera la textura GPU nítida para la vista actual (con debounce opcional para gestos)
@@ -318,7 +331,10 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
     try {
       final String lower = name.toLowerCase();
       final srcFile = File(selectedPath);
-      final int sizeBytes = await srcFile.exists() ? await srcFile.length() : 0;
+      if (!await srcFile.exists()) {
+        throw Exception('El archivo ya no existe en el dispositivo.');
+      }
+      final int sizeBytes = await srcFile.length();
       final String sizeMb = (sizeBytes / (1024 * 1024)).toStringAsFixed(1);
 
       if (!mounted) return;
@@ -351,6 +367,12 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
         fileName: name,
       );
 
+      // Guardar en historial de recientes ANTES de limpiar el archivo temporal de WhatsApp
+      final updatedRecents = await RecentPlansManager.recordOpenedPlan(
+        sourcePath: selectedPath,
+        fileName: name,
+      );
+
       if (isTempFile) {
         final tmpFile = File(targetDxfPath);
         if (await tmpFile.exists()) {
@@ -365,6 +387,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
       final oldSnap = _gpuSnapshot;
       setState(() {
         _doc = parsed;
+        _recentPlans = updatedRecents;
         _gpuSnapshot = null;
         _dimensions.clear();
         _showLineweights = false;
@@ -394,6 +417,195 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
         decoration: BoxDecoration(
           color: Colors.white24,
           borderRadius: BorderRadius.circular(2),
+        ),
+      ),
+    );
+  }
+
+  void _openRecentPlansSheet() async {
+    await _loadRecentPlans();
+    if (!mounted) return;
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.58,
+          maxChildSize: 0.88,
+          minChildSize: 0.35,
+          builder: (_, scrollCtrl) => Column(
+            children: [
+              const SizedBox(height: 10),
+              _buildSheetHandle(),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 0, 12, 8),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Planos Recientes (${_recentPlans.length}/${RecentPlansManager.maxEntries})',
+                          style: const TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        const Text(
+                          'Se guardan automáticamente al abrir desde WhatsApp o carpetas',
+                          style: TextStyle(fontSize: 11.5, color: Colors.white60),
+                        ),
+                      ],
+                    ),
+                    if (_recentPlans.isNotEmpty)
+                      TextButton(
+                        onPressed: () async {
+                          await RecentPlansManager.clearAll();
+                          setState(() => _recentPlans = []);
+                          setModalState(() {});
+                        },
+                        child: const Text(
+                          'Limpiar',
+                          style: TextStyle(color: Colors.redAccent),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: _recentPlans.isEmpty
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(28),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.history,
+                                size: 44,
+                                color: Colors.white24,
+                              ),
+                              const SizedBox(height: 12),
+                              const Text(
+                                'Aún no hay planos recientes',
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              const Text(
+                                'Cada archivo .dwg o .dxf que abras quedará guardado aquí para volver a abrirlo con un toque.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: Colors.white60,
+                                ),
+                              ),
+                              const SizedBox(height: 16),
+                              FilledButton.icon(
+                                onPressed: () {
+                                  Navigator.pop(ctx);
+                                  _openCadFile();
+                                },
+                                icon: const Icon(Icons.folder_open, size: 18),
+                                label: const Text('Abrir un plano ahora'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    : ListView.separated(
+                        controller: scrollCtrl,
+                        itemCount: _recentPlans.length,
+                        separatorBuilder: (_, __) =>
+                            const Divider(height: 1, indent: 68),
+                        itemBuilder: (_, idx) {
+                          final entry = _recentPlans[idx];
+                          final isCurrent = _doc.fileName == entry.name;
+                          return ListTile(
+                            leading: Container(
+                              width: 40,
+                              height: 40,
+                              decoration: BoxDecoration(
+                                color: isCurrent
+                                    ? Colors.tealAccent.withOpacity(0.18)
+                                    : const Color(0xFF212832),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: isCurrent
+                                      ? Colors.tealAccent
+                                      : Colors.white12,
+                                ),
+                              ),
+                              alignment: Alignment.center,
+                              child: Text(
+                                entry.extensionLabel,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                  color: isCurrent
+                                      ? Colors.tealAccent
+                                      : Colors.white70,
+                                ),
+                              ),
+                            ),
+                            title: Text(
+                              entry.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: isCurrent
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: isCurrent
+                                    ? Colors.tealAccent
+                                    : Colors.white,
+                              ),
+                            ),
+                            subtitle: Text(
+                              '${entry.formattedSize} · ${entry.formattedDate}${isCurrent ? " · Abierto" : ""}',
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                color: Colors.white60,
+                              ),
+                            ),
+                            trailing: IconButton(
+                              tooltip: 'Quitar del historial',
+                              icon: const Icon(
+                                Icons.delete_outline,
+                                size: 20,
+                                color: Colors.white54,
+                              ),
+                              onPressed: () async {
+                                final updated =
+                                    await RecentPlansManager.removeEntry(
+                                        entry.id);
+                                setState(() => _recentPlans = updated);
+                                setModalState(() {});
+                              },
+                            ),
+                            onTap: _isLoading
+                                ? null
+                                : () {
+                                    Navigator.pop(ctx);
+                                    _loadCadFromPath(
+                                      entry.storedPath,
+                                      entry.name,
+                                      deleteSourceAfter: false,
+                                    );
+                                  },
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1169,6 +1381,37 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
               ),
               actions: [
                 IconButton(
+                  tooltip: 'Planos recientes',
+                  icon: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      const Icon(Icons.history, size: 22),
+                      if (_recentPlans.isNotEmpty)
+                        Positioned(
+                          right: -4,
+                          top: -3,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 4, vertical: 1),
+                            decoration: BoxDecoration(
+                              color: Colors.tealAccent,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              '${_recentPlans.length}',
+                              style: const TextStyle(
+                                fontSize: 9,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.black,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  onPressed: _isLoading ? null : _openRecentPlansSheet,
+                ),
+                IconButton(
                   tooltip: 'Pantalla completa',
                   icon: const Icon(Icons.fullscreen, size: 22),
                   onPressed: () {
@@ -1176,17 +1419,6 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                     WidgetsBinding.instance.addPostFrameCallback(
                       (_) => _scheduleGpuRefresh(immediate: true),
                     );
-                  },
-                ),
-                IconButton(
-                  tooltip: 'Cargar plano demo',
-                  icon: const Icon(Icons.architecture, size: 21),
-                  onPressed: () {
-                    setState(() {
-                      _doc = CadDocument.sample();
-                      _showLineweights = false;
-                    });
-                    _zoomExtents();
                   },
                 ),
                 IconButton(
@@ -1267,7 +1499,6 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                     });
                     return;
                   }
-                  // Al soltar el dedo, regenera la textura GPU nítida al nuevo nivel de zoom
                   _scheduleGpuRefresh();
                 },
                 child: CustomPaint(
