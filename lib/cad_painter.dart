@@ -27,8 +27,55 @@ class CadGpuSnapshot {
   }
 }
 
-/// Motor de renderizado CAD agrupado por lotes (Color + Grosor) y texto vectorial en GPU.
+/// Motor de renderizado CAD agrupado por lotes (Color + Grosor), rellenos SOLID y texto vectorial nítido.
 class CadBatchRenderer {
+  static bool _isDashedLinetype(String lt) {
+    if (lt.isEmpty || lt == 'CONTINUOUS' || lt == 'BYLAYER' || lt == 'BYBLOCK') {
+      return false;
+    }
+    return lt.contains('DASH') ||
+        lt.contains('HIDDEN') ||
+        lt.contains('CENTER') ||
+        lt.contains('PHANTOM') ||
+        lt.contains('DOT') ||
+        lt.contains('ISO');
+  }
+
+  static void _addSegmentWithLinetype(
+    Path path,
+    double x1,
+    double y1,
+    double x2,
+    double y2,
+    bool dashed,
+  ) {
+    final dx = x2 - x1;
+    final dy = y2 - y1;
+    final dist = math.sqrt(dx * dx + dy * dy);
+    if (dist < 0.35) return;
+
+    if (!dashed || dist < 10.0) {
+      path.moveTo(x1, y1);
+      path.lineTo(x2, y2);
+      return;
+    }
+
+    // Patrón trazo-espacio limpio en coordenadas de pantalla
+    const double dashLen = 8.0;
+    const double gapLen = 4.5;
+    const double step = dashLen + gapLen;
+    final ux = dx / dist;
+    final uy = dy / dist;
+
+    double pos = 0.0;
+    while (pos < dist) {
+      final end = math.min(pos + dashLen, dist);
+      path.moveTo(x1 + ux * pos, y1 + uy * pos);
+      path.lineTo(x1 + ux * end, y1 + uy * end);
+      pos += step;
+    }
+  }
+
   static void paintDocumentToCanvas(
     Canvas canvas,
     Size size, {
@@ -56,18 +103,30 @@ class CadBatchRenderer {
       math.max(worldTop, worldBottom) + pad,
     );
 
-    // Lotes de geometría en coordenadas de pantalla agrupados por (Color + Grosor cuantizado)
-    // Esto reduce 16,000+ llamadas draw() a ~10-25 llamadas totales a la GPU.
+    // Lotes de rellenos SOLID agrupados por color
+    final Map<int, Path> fillBatches = {};
+    final Map<int, Color> fillColors = {};
+
+    // Lotes de geometría agrupados por (Color + Grosor cuantizado)
     final Map<int, Path> geometryBatches = {};
     final Map<int, Color> batchColors = {};
     final Map<int, double> batchWidths = {};
 
-    // Lotes de texto vectorial agrupados por color
+    // Lotes de texto vectorial agrupados por (Color + Grosor dinámico para máxima nitidez)
     final Map<int, Path> textBatches = {};
     final Map<int, Color> textColors = {};
+    final Map<int, double> textWidths = {};
+
+    Path getFillBatch(Color color) {
+      final int key = color.value;
+      return fillBatches.putIfAbsent(key, () {
+        fillColors[key] = color;
+        return Path();
+      });
+    }
 
     Path getGeomBatch(Color color, double strokePx) {
-      final int wBucket = (strokePx * 4.0).round().clamp(4, 48);
+      final int wBucket = (strokePx * 4.0).round().clamp(3, 48);
       final int key = (color.value << 6) ^ wBucket;
       return geometryBatches.putIfAbsent(key, () {
         batchColors[key] = color;
@@ -76,15 +135,18 @@ class CadBatchRenderer {
       });
     }
 
-    Path getTextBatch(Color color) {
-      final int key = color.value;
+    Path getTextBatch(Color color, double fontSizePx) {
+      // Grosor proporcional al tamaño de letra: letras chicas (0.500) súper finas y nítidas
+      final double strokePx = (fontSizePx * 0.085).clamp(0.55, 1.75);
+      final int wBucket = (strokePx * 8.0).round().clamp(4, 16);
+      final int key = (color.value << 5) ^ wBucket;
       return textBatches.putIfAbsent(key, () {
         textColors[key] = color;
+        textWidths[key] = wBucket / 8.0;
         return Path();
       });
     }
 
-    // Transformación afín acumulada en 2D para evitar canvas.save()/restore() miles de veces
     void collectEntity(
       CadEntity entity, {
       required double m00,
@@ -96,7 +158,9 @@ class CadBatchRenderer {
       required double accumScale,
       String? parentLayer,
       int? parentAci,
+      int? parentTrueColor,
       int? parentLw,
+      String? parentLinetype,
       int depth = 0,
     }) {
       if (depth > 8) return;
@@ -106,43 +170,80 @@ class CadBatchRenderer {
       final layer = document.layers[effectiveLayerName];
       if (layer != null && !layer.isVisible) return;
 
+      // 1. Resolver color: prioridad TrueColor RGB (420) -> ACI (62)
+      int? resolvedTrueColor = entity.trueColorRgb;
       int resolvedAci = entity.aciColor;
-      if (resolvedAci == 256) {
-        resolvedAci = layer?.aciColor ?? 7;
-      } else if (resolvedAci == 0) {
-        resolvedAci = parentAci ?? layer?.aciColor ?? 7;
+      if (resolvedTrueColor == null) {
+        if (resolvedAci == 256) {
+          resolvedTrueColor = layer?.trueColorRgb;
+          resolvedAci = layer?.aciColor ?? 7;
+        } else if (resolvedAci == 0) {
+          resolvedTrueColor = parentTrueColor ?? layer?.trueColorRgb;
+          resolvedAci = parentAci ?? layer?.aciColor ?? 7;
+        }
       }
 
-      final Color strokeColor = resolveAciColor(resolvedAci, backgroundColor);
+      final Color strokeColor = resolvedTrueColor != null
+          ? Color(0xFF000000 | (resolvedTrueColor & 0xFFFFFF))
+          : resolveAciColor(resolvedAci, backgroundColor);
+
+      // 2. Resolver tipo de línea
+      String resolvedLt = entity.linetype;
+      if (resolvedLt == 'BYLAYER') {
+        resolvedLt = layer?.linetype ?? 'CONTINUOUS';
+      } else if (resolvedLt == 'BYBLOCK') {
+        resolvedLt = parentLinetype ?? layer?.linetype ?? 'CONTINUOUS';
+      }
+      final bool dashed = _isDashedLinetype(resolvedLt);
+
       final double effectiveZoom = zoom * accumScale;
 
-      // Helper para proyectar punto local -> pantalla
       double sx(double x, double y) => pan.dx + (m00 * x + m01 * y + tx) * zoom;
       double sy(double x, double y) => pan.dy - (m10 * x + m11 * y + ty) * zoom;
 
       if (entity is CadText) {
         final double fontSizePx = entity.height * effectiveZoom;
-        if (fontSizePx < 2.6) return;
+        if (fontSizePx < 2.4) return;
         final double ox = sx(entity.x, entity.y);
         final double oy = sy(entity.x, entity.y);
-        // Culling rápido de texto fuera de pantalla
-        final double estW = entity.text.length * fontSizePx + 20.0;
-        if (ox + estW < -40 || ox - estW > size.width + 40 || oy + estW < -40 || oy - estW > size.height + 40) {
+        final double estW = entity.text.length * fontSizePx + 30.0;
+        if (ox + estW < -40 ||
+            ox - estW > size.width + 40 ||
+            oy + estW < -40 ||
+            oy - estW > size.height + 40) {
           return;
         }
 
         final Color finalTextColor = overrideTextColor ?? strokeColor;
         final double blockRot = math.atan2(m10, m00);
         final double totalRot = blockRot + entity.rotationDeg * math.pi / 180.0;
-        final path = getTextBatch(finalTextColor);
+        final double clampedSize = fontSizePx.clamp(2.4, 180.0);
+        final path = getTextBatch(finalTextColor, clampedSize);
         CadVectorFont.addTextToPath(
           path,
           text: entity.text,
           originX: ox,
           originY: oy,
-          fontSizePx: fontSizePx.clamp(2.6, 180.0),
+          fontSizePx: clampedSize,
           rotationRad: totalRot,
+          hAlignMode: entity.hAlignMode,
+          vAlignMode: entity.vAlignMode,
         );
+        return;
+      }
+
+      if (entity is CadSolid) {
+        final int count = entity.vertexCount;
+        if (count < 3) return;
+        final path = getFillBatch(strokeColor);
+        path.moveTo(sx(entity.coords[0], entity.coords[1]), sy(entity.coords[0], entity.coords[1]));
+        for (int i = 1; i < count; i++) {
+          path.lineTo(
+            sx(entity.coords[i * 2], entity.coords[i * 2 + 1]),
+            sy(entity.coords[i * 2], entity.coords[i * 2 + 1]),
+          );
+        }
+        path.close();
         return;
       }
 
@@ -156,7 +257,6 @@ class CadBatchRenderer {
         final double c = math.cos(rad);
         final double s = math.sin(rad);
 
-        // Matriz local del bloque: T(x,y) * R(rad) * S(bx,by) * T(-baseX, -baseY)
         final double l00 = c * bx;
         final double l01 = -s * by;
         final double l10 = s * bx;
@@ -164,7 +264,6 @@ class CadBatchRenderer {
         final double ltx = entity.x - (l00 * block.baseX + l01 * block.baseY);
         final double lty = entity.y - (l10 * block.baseX + l11 * block.baseY);
 
-        // Componer con matriz padre
         final double nm00 = m00 * l00 + m01 * l10;
         final double nm01 = m00 * l01 + m01 * l11;
         final double nm10 = m10 * l00 + m11 * l10;
@@ -185,17 +284,24 @@ class CadBatchRenderer {
             accumScale: nScale,
             parentLayer: effectiveLayerName,
             parentAci: resolvedAci,
+            parentTrueColor: resolvedTrueColor,
             parentLw: entity.lineweightRaw,
+            parentLinetype: resolvedLt,
             depth: depth + 1,
           );
         }
         return;
       }
 
-      // Grosor en píxeles reales de pantalla (100% independiente de la escala del bloque)
+      // 3. Grosor en píxeles reales de pantalla (normalizado e independiente de escala de bloque)
       double strokePx;
       if (!showLineweights) {
         strokePx = 1.0;
+        // Si es una polilínea con Global Width propio (ej. tubería principal), darle leve jerarquía controlada
+        if (entity is CadPolyline && entity.constWidth > 0) {
+          final double gwPx = (entity.constWidth * effectiveZoom).clamp(1.0, 3.2);
+          strokePx = math.max(strokePx, gwPx);
+        }
       } else {
         double mm;
         if (useCtbMode) {
@@ -210,27 +316,29 @@ class CadBatchRenderer {
           mm = rawLw >= 0 ? (rawLw / 100.0) : 0.25;
         }
         strokePx = (mm * 4.2 * lineweightScale).clamp(1.0, 12.0);
+        if (entity is CadPolyline && entity.constWidth > 0) {
+          final double gwPx = (entity.constWidth * effectiveZoom).clamp(1.0, 10.0);
+          strokePx = math.max(strokePx, gwPx);
+        }
       }
 
       final path = getGeomBatch(strokeColor, strokePx);
 
       if (entity is CadLine) {
-        final x1 = sx(entity.x1, entity.y1);
-        final y1 = sy(entity.x1, entity.y1);
-        final x2 = sx(entity.x2, entity.y2);
-        final y2 = sy(entity.x2, entity.y2);
-        if ((x2 - x1).abs() + (y2 - y1).abs() < 0.35) return;
-        path.moveTo(x1, y1);
-        path.lineTo(x2, y2);
+        _addSegmentWithLinetype(
+          path,
+          sx(entity.x1, entity.y1),
+          sy(entity.x1, entity.y1),
+          sx(entity.x2, entity.y2),
+          sy(entity.x2, entity.y2),
+          dashed,
+        );
       } else if (entity is CadPolyline) {
         final int count = entity.vertexCount;
         if (count < 2) return;
-        final double startX = sx(entity.coords[0], entity.coords[1]);
-        final double startY = sy(entity.coords[0], entity.coords[1]);
-        path.moveTo(startX, startY);
-
         final int segCount = entity.isClosed ? count : count - 1;
         final bulges = entity.bulges;
+
         for (int i = 0; i < segCount; i++) {
           final int idx1 = i * 2;
           final int idx2 = ((i + 1) % count) * 2;
@@ -241,9 +349,15 @@ class CadBatchRenderer {
           final bulge = (bulges != null && i < bulges.length) ? bulges[i] : 0.0;
 
           if (bulge.abs() < 1e-5) {
-            path.lineTo(sx(lx2, ly2), sy(lx2, ly2));
+            _addSegmentWithLinetype(
+              path,
+              sx(lx1, ly1),
+              sy(lx1, ly1),
+              sx(lx2, ly2),
+              sy(lx2, ly2),
+              dashed,
+            );
           } else {
-            // Teselación rápida del arco bulge para compatibilidad con escalas de bloque no uniformes
             final dx = lx2 - lx1;
             final dy = ly2 - ly1;
             final chord = math.sqrt(dx * dx + dy * dy);
@@ -258,12 +372,14 @@ class CadBatchRenderer {
             final cy = midY + (dx / chord) * sagittaDist * sign;
             final a1 = math.atan2(ly1 - cy, lx1 - cx);
             const int steps = 8;
+            double prevX = sx(lx1, ly1);
+            double prevY = sy(lx1, ly1);
+            path.moveTo(prevX, prevY);
             for (int st = 1; st <= steps; st++) {
               final ang = a1 + theta * (st / steps);
-              path.lineTo(
-                sx(cx + radius * math.cos(ang), cy + radius * math.sin(ang)),
-                sy(cx + radius * math.cos(ang), cy + radius * math.sin(ang)),
-              );
+              final nx = sx(cx + radius * math.cos(ang), cy + radius * math.sin(ang));
+              final ny = sy(cx + radius * math.cos(ang), cy + radius * math.sin(ang));
+              path.lineTo(nx, ny);
             }
           }
         }
@@ -337,24 +453,32 @@ class CadBatchRenderer {
       );
     }
 
-    // Dibujar todos los lotes de geometría en la GPU (solo ~10-25 drawPath en total)
-    final paint = Paint()
+    // 1. Dibujar rellenos SOLID primero
+    final fillPaint = Paint()
+      ..style = PaintingStyle.fill
+      ..isAntiAlias = true;
+    fillBatches.forEach((key, path) {
+      fillPaint.color = fillColors[key]!;
+      canvas.drawPath(path, fillPaint);
+    });
+
+    // 2. Dibujar lotes de geometría
+    final strokePaint = Paint()
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round
       ..isAntiAlias = true;
-
     geometryBatches.forEach((key, path) {
-      paint.color = batchColors[key]!;
-      paint.strokeWidth = batchWidths[key]!;
-      canvas.drawPath(path, paint);
+      strokePaint.color = batchColors[key]!;
+      strokePaint.strokeWidth = batchWidths[key]!;
+      canvas.drawPath(path, strokePaint);
     });
 
-    // Dibujar todos los textos vectoriales en la GPU (1 drawPath por color)
-    paint.strokeWidth = 1.15;
+    // 3. Dibujar textos vectoriales con grosor dinámico nítido
     textBatches.forEach((key, path) {
-      paint.color = textColors[key]!;
-      canvas.drawPath(path, paint);
+      strokePaint.color = textColors[key]!;
+      strokePaint.strokeWidth = textWidths[key]!;
+      canvas.drawPath(path, strokePaint);
     });
   }
 
@@ -421,14 +545,12 @@ class CadPainter extends CustomPainter {
   final Offset pan;
   final double zoom;
 
-  // Acotado lineal
   final List<LinearDimension> dimensions;
   final Color dimensionColor;
   final double dimScaleFactor;
   final int dimDecimals;
   final String dimUnitSuffix;
 
-  // Estado interactivo del acotado en curso
   final bool isDimensionMode;
   final int dimStep;
   final Offset? draftP1;
@@ -468,7 +590,6 @@ class CadPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     if (gpuSnapshot != null) {
-      // Fondo sólido + transformación de la textura GPU en 1 sola llamada (60-120 FPS garantizados)
       canvas.drawRect(Offset.zero & size, Paint()..color = backgroundColor);
       final snap = gpuSnapshot!;
       final double scaleRatio = zoom / snap.zoom;
@@ -485,7 +606,6 @@ class CadPainter extends CustomPainter {
       );
       canvas.restore();
     } else {
-      // Respaldo inmediato antes de que esté lista la primera instantánea GPU
       CadBatchRenderer.paintDocumentToCanvas(
         canvas,
         size,
@@ -501,7 +621,6 @@ class CadPainter extends CustomPainter {
       );
     }
 
-    // Las cotas y guías OSNAP siempre se dibujan encima en tiempo real con total nitidez
     for (final dim in dimensions) {
       _drawLinearDimension(canvas, dim, isPreview: false);
     }

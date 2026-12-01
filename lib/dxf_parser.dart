@@ -8,13 +8,17 @@ import 'dart:ui';
 class CadLayer {
   final String name;
   final int aciColor;
+  final int? trueColorRgb; // Código DXF 420 (0xRRGGBB)
   final int lineweightRaw; // Centésimas de mm (ej. 30 = 0.30 mm), -3 = Default
+  final String linetype;
   bool isVisible;
 
   CadLayer({
     required this.name,
     this.aciColor = 7,
+    this.trueColorRgb,
     this.lineweightRaw = -3,
+    this.linetype = 'CONTINUOUS',
     this.isVisible = true,
   });
 
@@ -25,13 +29,17 @@ class CadLayer {
 abstract class CadEntity {
   final String layerName;
   final int aciColor; // 256 = ByLayer, 0 = ByBlock
+  final int? trueColorRgb; // Código DXF 420 (0xRRGGBB)
   final int lineweightRaw; // -1 = ByLayer, -2 = ByBlock, -3 = Default, >=0 = 1/100 mm
+  final String linetype; // BYLAYER, BYBLOCK, CONTINUOUS, DASHED, etc.
   final Rect bounds;
 
   const CadEntity({
     required this.layerName,
     this.aciColor = 256,
+    this.trueColorRgb,
     this.lineweightRaw = -1,
+    this.linetype = 'BYLAYER',
     required this.bounds,
   });
 }
@@ -42,7 +50,9 @@ class CadLine extends CadEntity {
   CadLine({
     required super.layerName,
     super.aciColor,
+    super.trueColorRgb,
     super.lineweightRaw,
+    super.linetype,
     required this.x1,
     required this.y1,
     required this.x2,
@@ -58,17 +68,21 @@ class CadLine extends CadEntity {
 }
 
 class CadPolyline extends CadEntity {
-  final Float64List coords; // [x0, y0, x1, y1, ...] para mínimo consumo de RAM
+  final Float64List coords; // [x0, y0, x1, y1, ...]
   final Float64List? bulges;
   final bool isClosed;
+  final double constWidth; // Código DXF 43 (Global Width en AutoCAD)
 
   CadPolyline({
     required super.layerName,
     super.aciColor,
+    super.trueColorRgb,
     super.lineweightRaw,
+    super.linetype,
     required this.coords,
     this.bulges,
     this.isClosed = false,
+    this.constWidth = 0.0,
   }) : super(bounds: _calcBounds(coords));
 
   int get vertexCount => coords.length ~/ 2;
@@ -89,13 +103,30 @@ class CadPolyline extends CadEntity {
   }
 }
 
+class CadSolid extends CadEntity {
+  final Float64List coords; // 3 o 4 vértices en orden perimetral [x0, y0, ...]
+
+  CadSolid({
+    required super.layerName,
+    super.aciColor,
+    super.trueColorRgb,
+    super.lineweightRaw,
+    super.linetype,
+    required this.coords,
+  }) : super(bounds: CadPolyline._calcBounds(coords));
+
+  int get vertexCount => coords.length ~/ 2;
+}
+
 class CadCircle extends CadEntity {
   final double cx, cy, radius;
 
   CadCircle({
     required super.layerName,
     super.aciColor,
+    super.trueColorRgb,
     super.lineweightRaw,
+    super.linetype,
     required this.cx,
     required this.cy,
     required this.radius,
@@ -110,7 +141,9 @@ class CadArc extends CadEntity {
   CadArc({
     required super.layerName,
     super.aciColor,
+    super.trueColorRgb,
     super.lineweightRaw,
+    super.linetype,
     required this.cx,
     required this.cy,
     required this.radius,
@@ -127,7 +160,9 @@ class CadEllipse extends CadEntity {
   CadEllipse({
     required super.layerName,
     super.aciColor,
+    super.trueColorRgb,
     super.lineweightRaw,
+    super.linetype,
     required this.cx,
     required this.cy,
     required this.majorX,
@@ -146,16 +181,23 @@ class CadEllipse extends CadEntity {
 class CadText extends CadEntity {
   final double x, y, height, rotationDeg;
   final String text;
+  /// 0 = Izquierda, 1 = Centro, 2 = Derecha
+  final int hAlignMode;
+  /// 0 = Base/Abajo, 1 = Medio, 2 = Arriba
+  final int vAlignMode;
 
   CadText({
     required super.layerName,
     super.aciColor,
+    super.trueColorRgb,
     super.lineweightRaw,
     required this.x,
     required this.y,
     required this.height,
     required this.text,
     this.rotationDeg = 0.0,
+    this.hAlignMode = 0,
+    this.vAlignMode = 0,
   }) : super(
           bounds: _calcBounds(x, y, height, text),
         );
@@ -174,7 +216,9 @@ class CadInsert extends CadEntity {
   CadInsert({
     required super.layerName,
     super.aciColor,
+    super.trueColorRgb,
     super.lineweightRaw,
+    super.linetype,
     required this.blockName,
     required this.x,
     required this.y,
@@ -234,11 +278,17 @@ class CadDocument {
   factory CadDocument.sample() {
     final layers = <String, CadLayer>{
       'MUROS_ESTRUCTURA': CadLayer(name: 'MUROS_ESTRUCTURA', aciColor: 7, lineweightRaw: 50),
-      'TUBERIA_PRINCIPAL': CadLayer(name: 'TUBERIA_PRINCIPAL', aciColor: 4, lineweightRaw: 40),
-      'TUBERIA_SECUNDARIA': CadLayer(name: 'TUBERIA_SECUNDARIA', aciColor: 5, lineweightRaw: 25),
-      'EJES_REFERENCIA': CadLayer(name: 'EJES_REFERENCIA', aciColor: 1, lineweightRaw: 13),
-      'ACCESORIOS_VALVULAS': CadLayer(name: 'ACCESORIOS_VALVULAS', aciColor: 2, lineweightRaw: 30),
-      'TEXTOS_COTAS': CadLayer(name: 'TEXTOS_COTAS', aciColor: 3, lineweightRaw: 18),
+      'TUBERIA_PRINCIPAL': CadLayer(
+        name: 'TUBERIA_PRINCIPAL',
+        aciColor: 5,
+        trueColorRgb: 0x0066FF,
+        lineweightRaw: 40,
+        linetype: 'DASHDOT',
+      ),
+      'TUBERIA_SECUNDARIA': CadLayer(name: 'TUBERIA_SECUNDARIA', aciColor: 4, lineweightRaw: 25),
+      'EJES_REFERENCIA': CadLayer(name: 'EJES_REFERENCIA', aciColor: 1, lineweightRaw: 13, linetype: 'DASHED'),
+      'ACCESORIOS_VALVULAS': CadLayer(name: 'ACCESORIOS_VALVULAS', aciColor: 3, lineweightRaw: 30),
+      'TEXTOS_COTAS': CadLayer(name: 'TEXTOS_COTAS', aciColor: 7, lineweightRaw: 18),
     };
 
     final blocks = <String, CadBlock>{
@@ -248,10 +298,11 @@ class CadDocument {
           CadCircle(layerName: 'ACCESORIOS_VALVULAS', cx: 0, cy: 0, radius: 0.9),
           CadText(
             layerName: 'ACCESORIOS_VALVULAS',
-            x: -0.5,
-            y: 1.1,
+            x: 0.0,
+            y: 1.2,
             height: 0.32,
             text: 'VC-01 (BLOQUE)',
+            hAlignMode: 1,
           ),
         ],
       ),
@@ -274,12 +325,10 @@ class CadDocument {
       CadLine(layerName: 'TUBERIA_PRINCIPAL', x1: -10, y1: 37.5, x2: 130, y2: 37.5),
       CadLine(layerName: 'TUBERIA_SECUNDARIA', x1: 60, y1: 42.5, x2: 60, y2: 90),
       CadLine(layerName: 'TUBERIA_SECUNDARIA', x1: 63, y1: 42.5, x2: 63, y2: 90),
-      CadPolyline(
+      CadSolid(
         layerName: 'ACCESORIOS_VALVULAS',
         coords: Float64List.fromList([32, 33, 44, 47, 44, 33, 32, 47]),
-        isClosed: true,
       ),
-      // Bloque con escala 10x para verificar normalización de grosores en bloques
       CadInsert(
         layerName: 'ACCESORIOS_VALVULAS',
         blockName: 'BLOQUE_ETIQUETA_VALVULA',
@@ -299,23 +348,24 @@ class CadDocument {
       ),
       CadText(
         layerName: 'TEXTOS_COTAS',
-        x: 10,
+        x: 60,
         y: 62,
-        height: 4.5,
-        text: 'LECTOR PARA CHAVIN - VISOR DWG NATIVO',
+        height: 4.2,
+        text: 'LECTOR PARA CHAVIN - MOTOR AUTOCAD v10',
+        hAlignMode: 1,
       ),
       CadText(
         layerName: 'TEXTOS_COTAS',
         x: 12,
         y: 22,
-        height: 3.5,
-        text: 'LINEA IMPULSION Ø 150mm (GROSOR NORMALIZADO)',
+        height: 3.2,
+        text: 'LINEA IMPULSION Ø 150mm (TRUECOLOR + MLEADER)',
       ),
       CadText(
         layerName: 'TEXTOS_COTAS',
         x: 12,
         y: 14,
-        height: 3.2,
+        height: 3.0,
         text: 'INICIA EN GROSOR MINIMO | USA "TEXTO" O "LWT"',
       ),
     ];
@@ -479,37 +529,60 @@ class _StreamParseState {
   String section = '';
   bool expectingSectionName = false;
 
+  // Capa en curso
   bool inLayer = false;
   String layerName = '0';
   int layerColor = 7;
+  int? layerTrueColor;
   int layerLw = -3;
   int layerFlags = 0;
+  String layerLinetype = 'CONTINUOUS';
 
+  // Bloque en curso
   bool inBlock = false;
   String blockName = '';
   double blockBaseX = 0.0;
   double blockBaseY = 0.0;
   List<CadEntity> blockEntities = [];
 
+  // Entidad en curso
   String entityType = '';
   bool inClassicPolyline = false;
   String entLayer = '0';
   int entColor = 256;
+  int? entTrueColor;
   int entLw = -1;
+  String entLinetype = 'BYLAYER';
   double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+  double x3 = 0, y3 = 0, x4 = 0, y4 = 0;
   bool hasSecondPoint = false;
+  bool hasThirdPoint = false;
+  bool hasFourthPoint = false;
   double radius = 0, startAng = 0, endAng = 360;
   double height = 2.5, rot = 0, scaleX = 1.0, scaleY = 1.0;
+  double constWidth = 0.0;
   double ratio = 1.0, startParam = 0.0, endParam = math.pi * 2.0;
   int flags = 0;
-  int hAlign = 0;
-  int vAlign = 0;
+  int attachmentPoint = 1; // MTEXT código 71
+  int hAlign = 0; // TEXT código 72
+  int vAlign = 0; // TEXT código 73
   String text = '';
   String insertBlockName = '';
   final List<double> polyCoords = [];
   final List<double> polyBulges = [];
   bool hasBulges = false;
   double? pendingX;
+
+  // Estado específico para MLEADER / MULTILEADER
+  bool inMleaderLine = false;
+  double mleaderTextX = 0.0, mleaderTextY = 0.0;
+  bool hasMleaderTextPos = false;
+  double mleaderTextHeight = 2.5;
+  double mleaderTextRot = 0.0;
+  String mleaderText = '';
+  final List<List<double>> mleaderLines = [];
+  List<double> currentMleaderLine = [];
+  double? mleaderLandingX, mleaderLandingY;
 
   _StreamParseState({
     required this.layers,
@@ -545,8 +618,10 @@ class _StreamParseState {
           inLayer = true;
           layerName = '0';
           layerColor = 7;
+          layerTrueColor = null;
           layerLw = -3;
           layerFlags = 0;
+          layerLinetype = 'CONTINUOUS';
         }
         return;
       }
@@ -585,8 +660,14 @@ class _StreamParseState {
         case 2:
           layerName = val;
           break;
+        case 6:
+          layerLinetype = val.toUpperCase();
+          break;
         case 62:
           layerColor = int.tryParse(val) ?? 7;
+          break;
+        case 420:
+          layerTrueColor = int.tryParse(val);
           break;
         case 370:
           layerLw = int.tryParse(val) ?? -3;
@@ -624,7 +705,9 @@ class _StreamParseState {
     layers[layerName] = CadLayer(
       name: layerName,
       aciColor: layerColor.abs(),
+      trueColorRgb: layerTrueColor,
       lineweightRaw: layerLw,
+      linetype: layerLinetype,
       isVisible: layerColor >= 0 && (layerFlags & 1) == 0,
     );
     inLayer = false;
@@ -688,12 +771,20 @@ class _StreamParseState {
   void _resetEntityFields() {
     entLayer = '0';
     entColor = 256;
+    entTrueColor = null;
     entLw = -1;
+    entLinetype = 'BYLAYER';
     x1 = 0;
     y1 = 0;
     x2 = 0;
     y2 = 0;
+    x3 = 0;
+    y3 = 0;
+    x4 = 0;
+    y4 = 0;
     hasSecondPoint = false;
+    hasThirdPoint = false;
+    hasFourthPoint = false;
     radius = 0;
     startAng = 0;
     endAng = 360;
@@ -701,10 +792,12 @@ class _StreamParseState {
     rot = 0;
     scaleX = 1.0;
     scaleY = 1.0;
+    constWidth = 0.0;
     ratio = 1.0;
     startParam = 0.0;
     endParam = math.pi * 2.0;
     flags = 0;
+    attachmentPoint = 1;
     hAlign = 0;
     vAlign = 0;
     text = '';
@@ -713,6 +806,18 @@ class _StreamParseState {
     polyBulges.clear();
     hasBulges = false;
     pendingX = null;
+
+    inMleaderLine = false;
+    mleaderTextX = 0.0;
+    mleaderTextY = 0.0;
+    hasMleaderTextPos = false;
+    mleaderTextHeight = 2.5;
+    mleaderTextRot = 0.0;
+    mleaderText = '';
+    mleaderLines.clear();
+    currentMleaderLine = [];
+    mleaderLandingX = null;
+    mleaderLandingY = null;
   }
 
   void _onEntityAttribute(int code, String val) {
@@ -733,13 +838,92 @@ class _StreamParseState {
       return;
     }
 
+    // Manejo dedicado para MLEADER / MULTILEADER
+    if (entityType == 'MLEADER' || entityType == 'MULTILEADER') {
+      switch (code) {
+        case 8:
+          entLayer = val;
+          layers.putIfAbsent(entLayer, () => CadLayer(name: entLayer));
+          break;
+        case 6:
+          entLinetype = val.toUpperCase();
+          break;
+        case 62:
+          entColor = int.tryParse(val) ?? 256;
+          break;
+        case 420:
+          entTrueColor = int.tryParse(val);
+          break;
+        case 370:
+          entLw = int.tryParse(val) ?? -1;
+          break;
+        case 304:
+          if (val == 'LEADER_LINE{') {
+            inMleaderLine = true;
+            currentMleaderLine = [];
+          } else {
+            mleaderText += val;
+          }
+          break;
+        case 305:
+          if (inMleaderLine) {
+            if (currentMleaderLine.length >= 4) {
+              mleaderLines.add(currentMleaderLine);
+            }
+            currentMleaderLine = [];
+            inMleaderLine = false;
+          }
+          break;
+        case 10:
+          final v = double.tryParse(val) ?? 0.0;
+          if (inMleaderLine) {
+            pendingX = v;
+          } else {
+            mleaderLandingX = v;
+          }
+          break;
+        case 20:
+          final v = double.tryParse(val) ?? 0.0;
+          if (inMleaderLine && pendingX != null) {
+            currentMleaderLine.add(pendingX!);
+            currentMleaderLine.add(v);
+            pendingX = null;
+          } else {
+            mleaderLandingY = v;
+          }
+          break;
+        case 12:
+          mleaderTextX = double.tryParse(val) ?? 0.0;
+          hasMleaderTextPos = true;
+          break;
+        case 22:
+          mleaderTextY = double.tryParse(val) ?? 0.0;
+          hasMleaderTextPos = true;
+          break;
+        case 41:
+          final h = double.tryParse(val) ?? 0.0;
+          if (h > 0) mleaderTextHeight = h;
+          break;
+        case 42:
+          mleaderTextRot = (double.tryParse(val) ?? 0.0) * 180.0 / math.pi;
+          break;
+      }
+      return;
+    }
+
     switch (code) {
       case 8:
         entLayer = val;
         layers.putIfAbsent(entLayer, () => CadLayer(name: entLayer));
         break;
+      case 6:
+        entLinetype = val.toUpperCase();
+        break;
       case 62:
         entColor = int.tryParse(val) ?? 256;
+        break;
+      case 420:
+        entTrueColor = int.tryParse(val);
         break;
       case 370:
         entLw = int.tryParse(val) ?? -1;
@@ -747,7 +931,9 @@ class _StreamParseState {
       case 10:
         final v = double.tryParse(val) ?? 0.0;
         x1 = v;
-        if (entityType == 'LWPOLYLINE' || entityType == 'SPLINE') {
+        if (entityType == 'LWPOLYLINE' ||
+            entityType == 'SPLINE' ||
+            entityType == 'LEADER') {
           if (pendingX != null) {
             polyCoords.add(pendingX!);
             polyCoords.add(0.0);
@@ -759,7 +945,10 @@ class _StreamParseState {
       case 20:
         final v = double.tryParse(val) ?? 0.0;
         y1 = v;
-        if ((entityType == 'LWPOLYLINE' || entityType == 'SPLINE') && pendingX != null) {
+        if ((entityType == 'LWPOLYLINE' ||
+                entityType == 'SPLINE' ||
+                entityType == 'LEADER') &&
+            pendingX != null) {
           polyCoords.add(pendingX!);
           polyCoords.add(v);
           polyBulges.add(0.0);
@@ -775,6 +964,11 @@ class _StreamParseState {
           scaleY = double.tryParse(val) ?? 1.0;
         }
         break;
+      case 43:
+        if (entityType == 'LWPOLYLINE') {
+          constWidth = double.tryParse(val) ?? 0.0;
+        }
+        break;
       case 11:
         x2 = double.tryParse(val) ?? 0.0;
         hasSecondPoint = true;
@@ -782,6 +976,22 @@ class _StreamParseState {
       case 21:
         y2 = double.tryParse(val) ?? 0.0;
         hasSecondPoint = true;
+        break;
+      case 12:
+        x3 = double.tryParse(val) ?? 0.0;
+        hasThirdPoint = true;
+        break;
+      case 22:
+        y3 = double.tryParse(val) ?? 0.0;
+        hasThirdPoint = true;
+        break;
+      case 13:
+        x4 = double.tryParse(val) ?? 0.0;
+        hasFourthPoint = true;
+        break;
+      case 23:
+        y4 = double.tryParse(val) ?? 0.0;
+        hasFourthPoint = true;
         break;
       case 40:
         radius = double.tryParse(val) ?? 0.0;
@@ -801,6 +1011,9 @@ class _StreamParseState {
         break;
       case 70:
         flags = int.tryParse(val) ?? 0;
+        break;
+      case 71:
+        attachmentPoint = int.tryParse(val) ?? 1;
         break;
       case 72:
         hAlign = int.tryParse(val) ?? 0;
@@ -850,10 +1063,13 @@ class _StreamParseState {
       CadPolyline(
         layerName: entLayer,
         aciColor: entColor,
+        trueColorRgb: entTrueColor,
         lineweightRaw: entLw,
+        linetype: entLinetype,
         coords: Float64List.fromList(polyCoords),
         bulges: hasBulges ? Float64List.fromList(polyBulges) : null,
         isClosed: (flags & 1) == 1,
+        constWidth: constWidth,
       ),
     );
   }
@@ -867,7 +1083,9 @@ class _StreamParseState {
           CadLine(
             layerName: entLayer,
             aciColor: entColor,
+            trueColorRgb: entTrueColor,
             lineweightRaw: entLw,
+            linetype: entLinetype,
             x1: x1,
             y1: y1,
             x2: x2,
@@ -877,7 +1095,32 @@ class _StreamParseState {
         break;
       case 'LWPOLYLINE':
       case 'SPLINE':
+      case 'LEADER':
         _emitPolyline();
+        break;
+      case 'SOLID':
+      case '3DFACE':
+        if (hasThirdPoint) {
+          // En DXF SOLID los vértices vienen en orden 1, 2, 4, 3 (bow-tie) -> reordenar a perimetral 1, 2, 3, 4
+          final List<double> pts;
+          if (hasFourthPoint && entityType == 'SOLID') {
+            pts = [x1, y1, x2, y2, x4, y4, x3, y3];
+          } else if (hasFourthPoint) {
+            pts = [x1, y1, x2, y2, x3, y3, x4, y4];
+          } else {
+            pts = [x1, y1, x2, y2, x3, y3];
+          }
+          _addBuiltEntity(
+            CadSolid(
+              layerName: entLayer,
+              aciColor: entColor,
+              trueColorRgb: entTrueColor,
+              lineweightRaw: entLw,
+              linetype: entLinetype,
+              coords: Float64List.fromList(pts),
+            ),
+          );
+        }
         break;
       case 'CIRCLE':
         if (radius > 0) {
@@ -885,7 +1128,9 @@ class _StreamParseState {
             CadCircle(
               layerName: entLayer,
               aciColor: entColor,
+              trueColorRgb: entTrueColor,
               lineweightRaw: entLw,
+              linetype: entLinetype,
               cx: x1,
               cy: y1,
               radius: radius,
@@ -899,7 +1144,9 @@ class _StreamParseState {
             CadArc(
               layerName: entLayer,
               aciColor: entColor,
+              trueColorRgb: entTrueColor,
               lineweightRaw: entLw,
+              linetype: entLinetype,
               cx: x1,
               cy: y1,
               radius: radius,
@@ -914,7 +1161,9 @@ class _StreamParseState {
           CadEllipse(
             layerName: entLayer,
             aciColor: entColor,
+            trueColorRgb: entTrueColor,
             lineweightRaw: entLw,
+            linetype: entLinetype,
             cx: x1,
             cy: y1,
             majorX: x2,
@@ -931,24 +1180,103 @@ class _StreamParseState {
         if (entityType == 'ATTRIB' && (flags & 1) != 0) break;
         final cleanText = _cleanCadText(text);
         if (cleanText.isNotEmpty) {
-          final bool useAlignPt =
-              entityType != 'MTEXT' && (hAlign != 0 || vAlign != 0) && hasSecondPoint;
-          final double tx = useAlignPt ? x2 : x1;
-          final double ty = useAlignPt ? y2 : y1;
+          int hMode = 0;
+          int vMode = 0;
+          double tx = x1;
+          double ty = y1;
           double finalRot = rot;
-          if (entityType == 'MTEXT' && hasSecondPoint && (x2 != 0 || y2 != 0)) {
-            finalRot = math.atan2(y2, x2) * 180.0 / math.pi;
+
+          if (entityType == 'MTEXT') {
+            // Attachment point 1..9:
+            // 1=TL, 2=TC, 3=TR, 4=ML, 5=MC, 6=MR, 7=BL, 8=BC, 9=BR
+            final ap = attachmentPoint.clamp(1, 9);
+            hMode = (ap - 1) % 3; // 0=Left, 1=Center, 2=Right
+            final row = (ap - 1) ~/ 3; // 0=Top, 1=Middle, 2=Bottom
+            vMode = row == 0 ? 2 : (row == 1 ? 1 : 0);
+            if (hasSecondPoint && (x2 != 0 || y2 != 0)) {
+              finalRot = math.atan2(y2, x2) * 180.0 / math.pi;
+            }
+          } else {
+            final bool useAlignPt = (hAlign != 0 || vAlign != 0) && hasSecondPoint;
+            if (useAlignPt) {
+              tx = x2;
+              ty = y2;
+            }
+            if (hAlign == 1 || hAlign == 4) {
+              hMode = 1; // Center / Middle
+            } else if (hAlign == 2) {
+              hMode = 2; // Right
+            }
+            if (vAlign == 2 || hAlign == 4) {
+              vMode = 1; // Middle
+            } else if (vAlign == 3) {
+              vMode = 2; // Top
+            }
           }
+
           _addBuiltEntity(
             CadText(
               layerName: entLayer,
               aciColor: entColor,
+              trueColorRgb: entTrueColor,
               lineweightRaw: entLw,
               x: tx,
               y: ty,
               height: height,
               text: cleanText,
               rotationDeg: finalRot,
+              hAlignMode: hMode,
+              vAlignMode: vMode,
+            ),
+          );
+        }
+        break;
+      case 'MLEADER':
+      case 'MULTILEADER':
+        if (currentMleaderLine.length >= 4) {
+          mleaderLines.add(currentMleaderLine);
+        }
+        for (final line in mleaderLines) {
+          final pts = List<double>.from(line);
+          if (mleaderLandingX != null && mleaderLandingY != null) {
+            pts.add(mleaderLandingX!);
+            pts.add(mleaderLandingY!);
+          }
+          if (pts.length >= 4) {
+            _addBuiltEntity(
+              CadPolyline(
+                layerName: entLayer,
+                aciColor: entColor,
+                trueColorRgb: entTrueColor,
+                lineweightRaw: entLw,
+                linetype: entLinetype,
+                coords: Float64List.fromList(pts),
+                isClosed: false,
+              ),
+            );
+          }
+        }
+        final cleanMl = _cleanCadText(mleaderText);
+        if (cleanMl.isNotEmpty) {
+          final double tx = hasMleaderTextPos
+              ? mleaderTextX
+              : (mleaderLandingX ?? x1);
+          final double ty = hasMleaderTextPos
+              ? mleaderTextY
+              : (mleaderLandingY ?? y1);
+          _addBuiltEntity(
+            CadText(
+              layerName: entLayer,
+              aciColor: entColor,
+              trueColorRgb: entTrueColor,
+              lineweightRaw: entLw,
+              x: tx,
+              y: ty,
+              height: mleaderTextHeight,
+              text: cleanMl,
+              rotationDeg: mleaderTextRot,
+              hAlignMode: 0,
+              vAlignMode: 1,
             ),
           );
         }
@@ -971,7 +1299,9 @@ class _StreamParseState {
             CadInsert(
               layerName: entLayer,
               aciColor: entColor,
+              trueColorRgb: entTrueColor,
               lineweightRaw: entLw,
+              linetype: entLinetype,
               blockName: insertBlockName,
               x: x1,
               y: y1,
@@ -984,20 +1314,26 @@ class _StreamParseState {
         }
         break;
       case 'DIMENSION':
+      case 'ACAD_TABLE':
+        // Tanto DIMENSION (*D...) como ACAD_TABLE (*T...) guardan su geometría y textos en un bloque anónimo
         if (insertBlockName.isNotEmpty && blocks.containsKey(insertBlockName)) {
           final blk = blocks[insertBlockName]!;
           _addBuiltEntity(
             CadInsert(
               layerName: entLayer,
               aciColor: entColor,
+              trueColorRgb: entTrueColor,
               lineweightRaw: entLw,
+              linetype: entLinetype,
               blockName: insertBlockName,
-              x: 0.0,
-              y: 0.0,
+              x: entityType == 'ACAD_TABLE' ? x1 : 0.0,
+              y: entityType == 'ACAD_TABLE' ? y1 : 0.0,
               scaleX: 1.0,
               scaleY: 1.0,
               rotationDeg: 0.0,
-              bounds: blk.localBounds,
+              bounds: entityType == 'ACAD_TABLE'
+                  ? blk.localBounds.shift(Offset(x1, y1))
+                  : blk.localBounds,
             ),
           );
         }

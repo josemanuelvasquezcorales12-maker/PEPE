@@ -1,10 +1,8 @@
 import 'dart:math' as math;
 import 'dart:ui';
 
-/// Fuente vectorial ultraligera estilo AutoCAD (simplex.shx).
-/// Convierte caracteres en trazos dentro de un Path para renderizado masivo en GPU sin TextPainter.
+/// Fuente vectorial ultraligera estilo AutoCAD (simplex.shx) con justificación horizontal/vertical.
 class CadVectorFont {
-  // Cada glifo está definido en una cuadrícula normalizada X:[0..4], Y:[0..6] (Y hacia arriba en CAD)
   static const Map<String, List<List<double>>> _glyphs = {
     'A': [[0,0, 2,6, 4,0], [0.8,2, 3.2,2]],
     'B': [[0,0, 0,6, 2.8,6, 3.8,5.2, 3.8,4, 2.8,3.2, 0,3.2], [2.8,3.2, 4,2.4, 4,0.8, 2.8,0, 0,0]],
@@ -71,7 +69,6 @@ class CadVectorFont {
     '@': [[3.2,1.5, 2.6,1.2, 1.6,1.2, 1.2,1.8, 1.2,3.4, 1.8,4, 2.8,4, 3.2,3.4, 3.2,1.5, 3.8,1.5, 4,2.2, 4,4.6, 3,5.8, 1,5.8, 0,4.6, 0,1.4, 1,0.2, 3.2,0.2]],
   };
 
-  /// Normaliza acentos para mapearlos a su glifo vectorial sin perder legibilidad
   static String _normalizeChar(String ch) {
     switch (ch) {
       case 'á':
@@ -86,9 +83,13 @@ class CadVectorFont {
         return 'E';
       case 'í':
       case 'Í':
+      case 'ì':
+      case 'Ì':
         return 'I';
       case 'ó':
       case 'Ó':
+      case 'ò':
+      case 'Ò':
         return 'O';
       case 'ú':
       case 'Ú':
@@ -106,7 +107,9 @@ class CadVectorFont {
     }
   }
 
-  /// Agrega los trazos vectoriales de [text] directamente a [path] en coordenadas de pantalla.
+  /// Agrega los trazos vectoriales de [text] a [path] respetando alineación horizontal y vertical.
+  /// [hAlignMode]: 0=Left, 1=Center, 2=Right
+  /// [vAlignMode]: 0=Bottom/Baseline, 1=Middle, 2=Top
   static void addTextToPath(
     Path path, {
     required String text,
@@ -114,52 +117,82 @@ class CadVectorFont {
     required double originY,
     required double fontSizePx,
     required double rotationRad,
+    int hAlignMode = 0,
+    int vAlignMode = 0,
   }) {
     if (text.isEmpty || fontSizePx < 2.2) return;
 
     final double scale = fontSizePx / 6.0;
-    final double charAdvance = 5.2 * scale;
+    final double charAdvance = 5.1 * scale;
     final double lineAdvance = 8.4 * scale;
     final double cosA = math.cos(rotationRad);
     final double sinA = math.sin(rotationRad);
 
-    double cursorX = 0.0;
-    double cursorY = 0.0;
+    final lines = text.split('\n');
+    final int lineCount = lines.length;
+    final double totalHeight = fontSizePx + (lineCount - 1) * lineAdvance;
 
-    for (int i = 0; i < text.length; i++) {
-      final rawCh = text[i];
-      if (rawCh == '\n') {
-        cursorX = 0.0;
-        cursorY -= lineAdvance;
-        continue;
-      }
-      if (rawCh == ' ' || rawCh == '\t') {
-        cursorX += charAdvance * 0.85;
-        continue;
+    // Desplazamiento vertical de la primera línea según vAlignMode (en espacio CAD, Y hacia arriba)
+    double startY;
+    if (vAlignMode == 2) {
+      // Top: la parte superior de la 1ra línea coincide con Y=0
+      startY = -fontSizePx;
+    } else if (vAlignMode == 1) {
+      // Middle: el bloque completo queda centrado en Y=0
+      startY = (totalHeight / 2.0) - fontSizePx;
+    } else {
+      // Bottom/Baseline: la base de la última línea coincide con Y=0
+      startY = (lineCount - 1) * lineAdvance;
+    }
+
+    for (int lineIdx = 0; lineIdx < lineCount; lineIdx++) {
+      final line = lines[lineIdx];
+      final double lineY = startY - lineIdx * lineAdvance;
+
+      double lineWidth = 0.0;
+      for (int i = 0; i < line.length; i++) {
+        final rawCh = line[i];
+        lineWidth += (rawCh == ' ' || rawCh == '\t')
+            ? charAdvance * 0.85
+            : charAdvance;
       }
 
-      final ch = _normalizeChar(rawCh);
-      final strokes = _glyphs[ch];
-      if (strokes != null) {
-        for (final poly in strokes) {
-          if (poly.length < 4) continue;
-          for (int p = 0; p + 1 < poly.length; p += 2) {
-            final lx = cursorX + poly[p] * scale;
-            final ly = cursorY + poly[p + 1] * scale;
-            // En pantalla Y crece hacia abajo; rotamos en espacio CAD (Y arriba) y proyectamos
-            final rx = lx * cosA - ly * sinA;
-            final ry = lx * sinA + ly * cosA;
-            final sx = originX + rx;
-            final sy = originY - ry;
-            if (p == 0) {
-              path.moveTo(sx, sy);
-            } else {
-              path.lineTo(sx, sy);
+      double cursorX = 0.0;
+      if (hAlignMode == 1) {
+        cursorX = -lineWidth / 2.0;
+      } else if (hAlignMode == 2) {
+        cursorX = -lineWidth;
+      }
+
+      for (int i = 0; i < line.length; i++) {
+        final rawCh = line[i];
+        if (rawCh == ' ' || rawCh == '\t') {
+          cursorX += charAdvance * 0.85;
+          continue;
+        }
+
+        final ch = _normalizeChar(rawCh);
+        final strokes = _glyphs[ch];
+        if (strokes != null) {
+          for (final poly in strokes) {
+            if (poly.length < 4) continue;
+            for (int p = 0; p + 1 < poly.length; p += 2) {
+              final lx = cursorX + poly[p] * scale;
+              final ly = lineY + poly[p + 1] * scale;
+              final rx = lx * cosA - ly * sinA;
+              final ry = lx * sinA + ly * cosA;
+              final sx = originX + rx;
+              final sy = originY - ry;
+              if (p == 0) {
+                path.moveTo(sx, sy);
+              } else {
+                path.lineTo(sx, sy);
+              }
             }
           }
         }
+        cursorX += charAdvance;
       }
-      cursorX += charAdvance;
     }
   }
 }
