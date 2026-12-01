@@ -17,10 +17,180 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Generar estructura nativa Android
+      - name: Generar estructura nativa Android y registrar asociación DWG/DXF
         run: |
           flutter create . --platforms=android --project-name visor_cad_dwg
-          sed -i 's/android:label="visor_cad_dwg"/android:label="Lector para Chavín"/' android/app/src/main/AndroidManifest.xml
+          python3 - << 'EOF'
+          import glob, os, textwrap
+
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              manifest = f.read()
+
+          manifest = manifest.replace(
+              'android:label="visor_cad_dwg"',
+              'android:label="Lector para Chavín"',
+          )
+
+          intent_filters = textwrap.dedent('''
+              <intent-filter>
+                  <action android:name="android.intent.action.VIEW" />
+                  <category android:name="android.intent.category.DEFAULT" />
+                  <category android:name="android.intent.category.BROWSABLE" />
+                  <data android:scheme="content" />
+                  <data android:scheme="file" />
+                  <data android:mimeType="image/vnd.dwg" />
+                  <data android:mimeType="image/x-dwg" />
+                  <data android:mimeType="application/acad" />
+                  <data android:mimeType="application/x-acad" />
+                  <data android:mimeType="application/autocad_dwg" />
+                  <data android:mimeType="application/dwg" />
+                  <data android:mimeType="application/x-dwg" />
+                  <data android:mimeType="application/x-autocad" />
+                  <data android:mimeType="drawing/x-dwg" />
+                  <data android:mimeType="application/dxf" />
+                  <data android:mimeType="application/x-dxf" />
+                  <data android:mimeType="image/vnd.dxf" />
+                  <data android:mimeType="application/octet-stream" />
+              </intent-filter>
+              <intent-filter>
+                  <action android:name="android.intent.action.VIEW" />
+                  <category android:name="android.intent.category.DEFAULT" />
+                  <category android:name="android.intent.category.BROWSABLE" />
+                  <data android:scheme="content" />
+                  <data android:scheme="file" />
+                  <data android:host="*" />
+                  <data android:mimeType="*/*" />
+                  <data android:pathPattern=".*\\.dwg" />
+                  <data android:pathPattern=".*\\.DWG" />
+                  <data android:pathPattern=".*\\.dxf" />
+                  <data android:pathPattern=".*\\.DXF" />
+              </intent-filter>
+              <intent-filter>
+                  <action android:name="android.intent.action.SEND" />
+                  <category android:name="android.intent.category.DEFAULT" />
+                  <data android:mimeType="*/*" />
+              </intent-filter>
+          ''')
+
+          if "image/vnd.dwg" not in manifest:
+              manifest = manifest.replace("</activity>", intent_filters + "\n        </activity>", 1)
+
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              f.write(manifest)
+          print("AndroidManifest.xml actualizado con intent-filters DWG/DXF.")
+
+          kt_files = glob.glob("android/app/src/main/kotlin/**/MainActivity.kt", recursive=True)
+          if not kt_files:
+              raise RuntimeError("No se encontró MainActivity.kt")
+
+          kt_path = kt_files[0]
+          with open(kt_path, "r", encoding="utf-8") as f:
+              first_line = f.readline().strip()
+
+          kt_body = textwrap.dedent('''
+              import android.content.Intent
+              import android.net.Uri
+              import android.os.Bundle
+              import android.provider.OpenableColumns
+              import io.flutter.embedding.android.FlutterActivity
+              import io.flutter.embedding.engine.FlutterEngine
+              import io.flutter.plugin.common.MethodChannel
+              import java.io.File
+              import java.io.FileOutputStream
+
+              class MainActivity : FlutterActivity() {
+                  private val CHANNEL = "lector_chavin/open_file"
+                  private var methodChannel: MethodChannel? = null
+                  private var pendingFile: Map<String, String>? = null
+
+                  override fun onCreate(savedInstanceState: Bundle?) {
+                      super.onCreate(savedInstanceState)
+                      handleIncomingIntent(intent)
+                  }
+
+                  override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                      super.configureFlutterEngine(flutterEngine)
+                      methodChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+                      methodChannel?.setMethodCallHandler { call, result ->
+                          if (call.method == "getInitialFile") {
+                              result.success(pendingFile)
+                              pendingFile = null
+                          } else {
+                              result.notImplemented()
+                          }
+                      }
+                  }
+
+                  override fun onNewIntent(intent: Intent) {
+                      super.onNewIntent(intent)
+                      setIntent(intent)
+                      val fileInfo = extractFileFromIntent(intent)
+                      if (fileInfo != null) {
+                          if (methodChannel != null) {
+                              methodChannel?.invokeMethod("onOpenFile", fileInfo)
+                          } else {
+                              pendingFile = fileInfo
+                          }
+                      }
+                  }
+
+                  private fun handleIncomingIntent(intent: Intent?) {
+                      val fileInfo = extractFileFromIntent(intent)
+                      if (fileInfo != null) {
+                          pendingFile = fileInfo
+                      }
+                  }
+
+                  private fun extractFileFromIntent(intent: Intent?): Map<String, String>? {
+                      if (intent == null) return null
+                      val uri: Uri? = when (intent.action) {
+                          Intent.ACTION_VIEW -> intent.data
+                          Intent.ACTION_SEND -> intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                          else -> null
+                      }
+                      if (uri == null) return null
+                      return copyUriToCache(uri)
+                  }
+
+                  private fun copyUriToCache(uri: Uri): Map<String, String>? {
+                      return try {
+                          var displayName: String? = null
+                          if (uri.scheme == "content") {
+                              contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                                  if (cursor.moveToFirst()) {
+                                      val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                      if (idx >= 0) displayName = cursor.getString(idx)
+                                  }
+                              }
+                          }
+                          if (displayName.isNullOrBlank()) {
+                              displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "Plano.dwg"
+                          }
+                          val safeName = displayName!!.replace(Regex("[^a-zA-Z0-9._ -]"), "_")
+                          val finalName = if (safeName.lowercase().endsWith(".dwg") || safeName.lowercase().endsWith(".dxf")) {
+                              safeName
+                          } else {
+                              "$safeName.dwg"
+                          }
+                          val destFile = File(cacheDir, "${System.currentTimeMillis()}_$finalName")
+                          contentResolver.openInputStream(uri)?.use { input ->
+                              FileOutputStream(destFile).use { output ->
+                                  input.copyTo(output)
+                              }
+                          } ?: return null
+                          mapOf("path" to destFile.absolutePath, "name" to finalName)
+                      } catch (e: Exception) {
+                          null
+                      }
+                  }
+              }
+          ''')
+
+          with open(kt_path, "w", encoding="utf-8") as f:
+              f.write(first_line + "\n" + kt_body)
+          print("MainActivity.kt actualizado en:", kt_path)
+          EOF
 
       - name: Compilar LibreDWG + Puente Nativo (.so) para Android
         run: |
@@ -72,7 +242,6 @@ jobs:
           python3 - << 'EOF'
           import glob, json, os, re, shutil, urllib.parse
 
-          # 1. Init script global de Gradle para forzar mavenCentral() y google()
           init_dir = os.path.expanduser("~/.gradle/init.d")
           os.makedirs(init_dir, exist_ok=True)
           with open(os.path.join(init_dir, "repos.gradle"), "w", encoding="utf-8") as f:
@@ -97,7 +266,6 @@ jobs:
                   "}\n"
               )
 
-          # 2. Asegurar mavenCentral() y google() en settings.gradle(.kts) del proyecto y de flutter_tools/gradle
           flutter_bin = shutil.which("flutter")
           flutter_root = os.environ.get("FLUTTER_ROOT") or (
               os.path.dirname(os.path.dirname(os.path.realpath(flutter_bin))) if flutter_bin else ""
@@ -142,7 +310,6 @@ jobs:
                   f.write(txt)
               print("Repositorios asegurados en:", sf)
 
-          # 3. Actualizar compileSdk -> 36 en la app y en plugins (como file_picker)
           paths = set(glob.glob("android/app/build.gradle*"))
           pub_cache = os.environ.get("PUB_CACHE") or os.path.expanduser("~/.pub-cache")
           paths.update(glob.glob(os.path.join(pub_cache, "hosted", "*", "*", "android", "build.gradle*")))
@@ -173,5 +340,5 @@ jobs:
       - name: Subir APK instalable
         uses: actions/upload-artifact@v4
         with:
-          name: Lector-Para-Chavin-APK-v3
+          name: Lector-Para-Chavin-APK-v4
           path: build/app/outputs/flutter-apk/app-release.apk
