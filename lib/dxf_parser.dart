@@ -1,4 +1,8 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui';
 
 class CadLayer {
@@ -22,20 +26,20 @@ abstract class CadEntity {
   final String layerName;
   final int aciColor; // 256 = ByLayer, 0 = ByBlock
   final int lineweightRaw; // -1 = ByLayer, -2 = ByBlock, -3 = Default, >=0 = 1/100 mm
+  final Rect bounds;
 
   const CadEntity({
     required this.layerName,
     this.aciColor = 256,
     this.lineweightRaw = -1,
+    required this.bounds,
   });
-
-  Rect getBounds();
 }
 
 class CadLine extends CadEntity {
   final double x1, y1, x2, y2;
 
-  const CadLine({
+  CadLine({
     required super.layerName,
     super.aciColor,
     super.lineweightRaw,
@@ -43,41 +47,43 @@ class CadLine extends CadEntity {
     required this.y1,
     required this.x2,
     required this.y2,
-  });
-
-  @override
-  Rect getBounds() => Rect.fromLTRB(
-        math.min(x1, x2),
-        math.min(y1, y2),
-        math.max(x1, x2),
-        math.max(y1, y2),
-      );
+  }) : super(
+          bounds: Rect.fromLTRB(
+            math.min(x1, x2),
+            math.min(y1, y2),
+            math.max(x1, x2),
+            math.max(y1, y2),
+          ),
+        );
 }
 
 class CadPolyline extends CadEntity {
-  final List<Offset> points;
-  final List<double> bulges;
+  final Float64List coords; // [x0, y0, x1, y1, ...] para mínimo consumo de RAM
+  final Float64List? bulges;
   final bool isClosed;
 
-  const CadPolyline({
+  CadPolyline({
     required super.layerName,
     super.aciColor,
     super.lineweightRaw,
-    required this.points,
-    this.bulges = const [],
+    required this.coords,
+    this.bulges,
     this.isClosed = false,
-  });
+  }) : super(bounds: _calcBounds(coords));
 
-  @override
-  Rect getBounds() {
-    if (points.isEmpty) return Rect.zero;
-    double minX = points.first.dx, maxX = points.first.dx;
-    double minY = points.first.dy, maxY = points.first.dy;
-    for (final p in points) {
-      if (p.dx < minX) minX = p.dx;
-      if (p.dx > maxX) maxX = p.dx;
-      if (p.dy < minY) minY = p.dy;
-      if (p.dy > maxY) maxY = p.dy;
+  int get vertexCount => coords.length ~/ 2;
+
+  static Rect _calcBounds(Float64List coords) {
+    if (coords.length < 2) return Rect.zero;
+    double minX = coords[0], maxX = coords[0];
+    double minY = coords[1], maxY = coords[1];
+    for (int i = 2; i + 1 < coords.length; i += 2) {
+      final x = coords[i];
+      final y = coords[i + 1];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
     }
     return Rect.fromLTRB(minX, minY, maxX, maxY);
   }
@@ -86,24 +92,22 @@ class CadPolyline extends CadEntity {
 class CadCircle extends CadEntity {
   final double cx, cy, radius;
 
-  const CadCircle({
+  CadCircle({
     required super.layerName,
     super.aciColor,
     super.lineweightRaw,
     required this.cx,
     required this.cy,
     required this.radius,
-  });
-
-  @override
-  Rect getBounds() =>
-      Rect.fromLTRB(cx - radius, cy - radius, cx + radius, cy + radius);
+  }) : super(
+          bounds: Rect.fromLTRB(cx - radius, cy - radius, cx + radius, cy + radius),
+        );
 }
 
 class CadArc extends CadEntity {
   final double cx, cy, radius, startAngleDeg, endAngleDeg;
 
-  const CadArc({
+  CadArc({
     required super.layerName,
     super.aciColor,
     super.lineweightRaw,
@@ -112,17 +116,15 @@ class CadArc extends CadEntity {
     required this.radius,
     required this.startAngleDeg,
     required this.endAngleDeg,
-  });
-
-  @override
-  Rect getBounds() =>
-      Rect.fromLTRB(cx - radius, cy - radius, cx + radius, cy + radius);
+  }) : super(
+          bounds: Rect.fromLTRB(cx - radius, cy - radius, cx + radius, cy + radius),
+        );
 }
 
 class CadEllipse extends CadEntity {
   final double cx, cy, majorX, majorY, ratio, startParam, endParam;
 
-  const CadEllipse({
+  CadEllipse({
     required super.layerName,
     super.aciColor,
     super.lineweightRaw,
@@ -133,10 +135,9 @@ class CadEllipse extends CadEntity {
     required this.ratio,
     this.startParam = 0.0,
     this.endParam = math.pi * 2.0,
-  });
+  }) : super(bounds: _calcBounds(cx, cy, majorX, majorY));
 
-  @override
-  Rect getBounds() {
+  static Rect _calcBounds(double cx, double cy, double majorX, double majorY) {
     final r = math.sqrt(majorX * majorX + majorY * majorY);
     return Rect.fromLTRB(cx - r, cy - r, cx + r, cy + r);
   }
@@ -146,7 +147,7 @@ class CadText extends CadEntity {
   final double x, y, height, rotationDeg;
   final String text;
 
-  const CadText({
+  CadText({
     required super.layerName,
     super.aciColor,
     super.lineweightRaw,
@@ -155,17 +156,21 @@ class CadText extends CadEntity {
     required this.height,
     required this.text,
     this.rotationDeg = 0.0,
-  });
-
-  @override
-  Rect getBounds() => Rect.fromLTWH(x, y, text.length * height * 0.6, height);
+  }) : super(
+          bounds: Rect.fromLTWH(
+            x - height,
+            y - height,
+            math.max(text.length * height * 0.7, height * 2),
+            height * 2.5,
+          ),
+        );
 }
 
 class CadInsert extends CadEntity {
   final String blockName;
   final double x, y, scaleX, scaleY, rotationDeg;
 
-  const CadInsert({
+  CadInsert({
     required super.layerName,
     super.aciColor,
     super.lineweightRaw,
@@ -175,23 +180,39 @@ class CadInsert extends CadEntity {
     this.scaleX = 1.0,
     this.scaleY = 1.0,
     this.rotationDeg = 0.0,
+    required super.bounds,
   });
-
-  @override
-  Rect getBounds() => Rect.fromLTWH(x, y, 0.1, 0.1);
 }
 
 class CadBlock {
   final String name;
   final double baseX, baseY;
   final List<CadEntity> entities;
+  final Rect localBounds;
 
-  const CadBlock({
+  CadBlock({
     required this.name,
     this.baseX = 0.0,
     this.baseY = 0.0,
     required this.entities,
-  });
+  }) : localBounds = _computeLocalBounds(entities);
+
+  static Rect _computeLocalBounds(List<CadEntity> entities) {
+    double minX = double.infinity, minY = double.infinity;
+    double maxX = -double.infinity, maxY = -double.infinity;
+    for (final e in entities) {
+      final r = e.bounds;
+      if (r.isEmpty && r.left == 0 && r.top == 0) continue;
+      if (r.left < minX) minX = r.left;
+      if (r.top < minY) minY = r.top;
+      if (r.right > maxX) maxX = r.right;
+      if (r.bottom > maxY) maxY = r.bottom;
+    }
+    if (!minX.isFinite || !minY.isFinite) {
+      return const Rect.fromLTRB(-1, -1, 1, 1);
+    }
+    return Rect.fromLTRB(minX, minY, maxX, maxY);
+  }
 }
 
 class CadDocument {
@@ -209,7 +230,6 @@ class CadDocument {
     required this.bounds,
   });
 
-  /// Plano de demostración con grosores reales (0.13 mm a 0.50 mm)
   factory CadDocument.sample() {
     final layers = <String, CadLayer>{
       'MUROS_ESTRUCTURA': CadLayer(name: 'MUROS_ESTRUCTURA', aciColor: 7, lineweightRaw: 50),
@@ -221,29 +241,29 @@ class CadDocument {
     };
 
     final entities = <CadEntity>[
-      const CadPolyline(
+      CadPolyline(
         layerName: 'MUROS_ESTRUCTURA',
-        points: [Offset(0, 0), Offset(120, 0), Offset(120, 80), Offset(0, 80)],
+        coords: Float64List.fromList([0, 0, 120, 0, 120, 80, 0, 80]),
         isClosed: true,
       ),
-      const CadPolyline(
+      CadPolyline(
         layerName: 'MUROS_ESTRUCTURA',
-        points: [Offset(6, 6), Offset(114, 6), Offset(114, 74), Offset(6, 74)],
+        coords: Float64List.fromList([6, 6, 114, 6, 114, 74, 6, 74]),
         isClosed: true,
       ),
-      const CadLine(layerName: 'EJES_REFERENCIA', x1: -10, y1: 40, x2: 130, y2: 40),
-      const CadLine(layerName: 'EJES_REFERENCIA', x1: 60, y1: -10, x2: 60, y2: 90),
-      const CadLine(layerName: 'TUBERIA_PRINCIPAL', x1: -10, y1: 42.5, x2: 130, y2: 42.5),
-      const CadLine(layerName: 'TUBERIA_PRINCIPAL', x1: -10, y1: 37.5, x2: 130, y2: 37.5),
-      const CadLine(layerName: 'TUBERIA_SECUNDARIA', x1: 60, y1: 42.5, x2: 60, y2: 90),
-      const CadLine(layerName: 'TUBERIA_SECUNDARIA', x1: 63, y1: 42.5, x2: 63, y2: 90),
-      const CadPolyline(
+      CadLine(layerName: 'EJES_REFERENCIA', x1: -10, y1: 40, x2: 130, y2: 40),
+      CadLine(layerName: 'EJES_REFERENCIA', x1: 60, y1: -10, x2: 60, y2: 90),
+      CadLine(layerName: 'TUBERIA_PRINCIPAL', x1: -10, y1: 42.5, x2: 130, y2: 42.5),
+      CadLine(layerName: 'TUBERIA_PRINCIPAL', x1: -10, y1: 37.5, x2: 130, y2: 37.5),
+      CadLine(layerName: 'TUBERIA_SECUNDARIA', x1: 60, y1: 42.5, x2: 60, y2: 90),
+      CadLine(layerName: 'TUBERIA_SECUNDARIA', x1: 63, y1: 42.5, x2: 63, y2: 90),
+      CadPolyline(
         layerName: 'ACCESORIOS_VALVULAS',
-        points: [Offset(32, 33), Offset(44, 47), Offset(44, 33), Offset(32, 47)],
+        coords: Float64List.fromList([32, 33, 44, 47, 44, 33, 32, 47]),
         isClosed: true,
       ),
-      const CadCircle(layerName: 'ACCESORIOS_VALVULAS', cx: 38, cy: 40, radius: 9),
-      const CadArc(
+      CadCircle(layerName: 'ACCESORIOS_VALVULAS', cx: 38, cy: 40, radius: 9),
+      CadArc(
         layerName: 'ACCESORIOS_VALVULAS',
         cx: 60,
         cy: 42.5,
@@ -251,21 +271,21 @@ class CadDocument {
         startAngleDeg: 0,
         endAngleDeg: 90,
       ),
-      const CadText(
+      CadText(
         layerName: 'TEXTOS_COTAS',
         x: 10,
         y: 62,
         height: 4.5,
         text: 'LECTOR PARA CHAVIN - VISOR DWG NATIVO',
       ),
-      const CadText(
+      CadText(
         layerName: 'TEXTOS_COTAS',
         x: 12,
         y: 22,
         height: 3.5,
         text: 'LINEA IMPULSION DN 150mm (GROSOR 0.40mm)',
       ),
-      const CadText(
+      CadText(
         layerName: 'TEXTOS_COTAS',
         x: 12,
         y: 14,
@@ -284,64 +304,66 @@ class CadDocument {
   }
 }
 
+/// Lector DXF por flujo (Streaming) en segundo plano para archivos grandes (50-300 MB)
 class DxfParser {
-  static CadDocument parse(String content, {String fileName = 'Plano.dwg'}) {
-    final rawLines = content.split(RegExp(r'\r?\n'));
-    final pairs = <MapEntry<int, String>>[];
+  static Future<CadDocument> parseFileInBackground(
+    String filePath, {
+    String fileName = 'Plano.dwg',
+  }) {
+    return Isolate.run(() => _parseFileSyncStreaming(filePath, fileName));
+  }
 
-    for (int i = 0; i + 1 < rawLines.length; i += 2) {
-      final code = int.tryParse(rawLines[i].trim());
-      if (code != null) {
-        pairs.add(MapEntry(code, rawLines[i + 1].trim()));
-      }
-    }
-
+  static CadDocument _parseFileSyncStreaming(String filePath, String fileName) {
     final layers = <String, CadLayer>{
       '0': CadLayer(name: '0', aciColor: 7, lineweightRaw: -3),
     };
     final blocks = <String, CadBlock>{};
     final entities = <CadEntity>[];
 
-    String currentSection = '';
-    int i = 0;
+    final raf = File(filePath).openSync(mode: FileMode.read);
+    const int chunkSize = 262144; // 256 KB por bloque
+    final buffer = Uint8List(chunkSize);
+    final lineBytes = <int>[];
 
-    while (i < pairs.length) {
-      final code = pairs[i].key;
-      final val = pairs[i].value;
+    String? pendingCodeStr;
+    final state = _StreamParseState(layers: layers, blocks: blocks, entities: entities);
 
-      if (code == 0 && val == 'SECTION') {
-        if (i + 1 < pairs.length && pairs[i + 1].key == 2) {
-          currentSection = pairs[i + 1].value.toUpperCase();
-          i += 2;
-          continue;
+    void handleLine(String line) {
+      if (pendingCodeStr == null) {
+        pendingCodeStr = line.trim();
+      } else {
+        final code = int.tryParse(pendingCodeStr!);
+        pendingCodeStr = null;
+        if (code != null) {
+          state.onPair(code, line.trim());
         }
-      } else if (code == 0 && val == 'ENDSEC') {
-        currentSection = '';
-        i++;
-        continue;
       }
+    }
 
-      if (currentSection == 'TABLES') {
-        if (code == 0 && val == 'LAYER') {
-          i = _parseLayer(pairs, i + 1, layers);
-          continue;
-        }
-      } else if (currentSection == 'BLOCKS') {
-        if (code == 0 && val == 'BLOCK') {
-          i = _parseBlock(pairs, i + 1, blocks, layers);
-          continue;
-        }
-      } else if (currentSection == 'ENTITIES') {
-        if (code == 0) {
-          final res = _parseEntity(pairs, i, layers);
-          if (res.entity != null) {
-            entities.add(res.entity!);
+    try {
+      while (true) {
+        final bytesRead = raf.readIntoSync(buffer);
+        if (bytesRead <= 0) break;
+
+        for (int i = 0; i < bytesRead; i++) {
+          final b = buffer[i];
+          if (b == 10) {
+            if (lineBytes.isNotEmpty && lineBytes.last == 13) {
+              lineBytes.removeLast();
+            }
+            handleLine(utf8.decode(lineBytes, allowMalformed: true));
+            lineBytes.clear();
+          } else {
+            lineBytes.add(b);
           }
-          i = res.nextIndex;
-          continue;
         }
       }
-      i++;
+      if (lineBytes.isNotEmpty) {
+        handleLine(utf8.decode(lineBytes, allowMalformed: true));
+      }
+      state.flushPending();
+    } finally {
+      raf.closeSync();
     }
 
     final bounds = _computeDocumentBounds(entities, blocks);
@@ -354,292 +376,490 @@ class DxfParser {
     );
   }
 
-  static int _parseLayer(
-    List<MapEntry<int, String>> pairs,
-    int start,
-    Map<String, CadLayer> layers,
+  static Rect _computeDocumentBounds(
+    List<CadEntity> entities,
+    Map<String, CadBlock> blocks,
   ) {
-    String name = '0';
-    int color = 7;
-    int lw = -3;
-    int flags = 0;
+    // Calcular límites usando percentiles/rango robusto para evitar puntos atípicos en (0,0) o infinito
+    final xs = <double>[];
+    final ys = <double>[];
 
-    int i = start;
-    while (i < pairs.length && pairs[i].key != 0) {
-      final c = pairs[i].key;
-      final v = pairs[i].value;
-      switch (c) {
+    for (final e in entities) {
+      Rect r = e.bounds;
+      if (e is CadInsert) {
+        final blk = blocks[e.blockName];
+        if (blk != null) {
+          final lb = blk.localBounds;
+          r = Rect.fromLTRB(
+            e.x + (lb.left - blk.baseX) * e.scaleX,
+            e.y + (lb.top - blk.baseY) * e.scaleY,
+            e.x + (lb.right - blk.baseX) * e.scaleX,
+            e.y + (lb.bottom - blk.baseY) * e.scaleY,
+          );
+        } else {
+          r = Rect.fromLTWH(e.x, e.y, 0.1, 0.1);
+        }
+      }
+      if (!r.left.isFinite || !r.top.isFinite || !r.right.isFinite || !r.bottom.isFinite) {
+        continue;
+      }
+      if (r.isEmpty && r.left == 0 && r.top == 0) continue;
+      xs.add(r.left);
+      xs.add(r.right);
+      ys.add(r.top);
+      ys.add(r.bottom);
+    }
+
+    if (xs.isEmpty || ys.isEmpty) {
+      return const Rect.fromLTRB(0, 0, 100, 100);
+    }
+
+    xs.sort();
+    ys.sort();
+
+    // Si hay algún punto aislado en (0,0) lejos de coordenadas UTM, recortar extremos 0.5%
+    int lowIdx = 0;
+    int highIdx = xs.length - 1;
+    if (xs.length > 200) {
+      lowIdx = (xs.length * 0.005).floor();
+      highIdx = (xs.length * 0.995).ceil().clamp(lowIdx, xs.length - 1);
+    }
+
+    double minX = xs[lowIdx];
+    double maxX = xs[highIdx];
+    double minY = ys[lowIdx];
+    double maxY = ys[highIdx];
+
+    if ((maxX - minX).abs() < 1e-6) {
+      minX = xs.first;
+      maxX = xs.last;
+    }
+    if ((maxY - minY).abs() < 1e-6) {
+      minY = ys.first;
+      maxY = ys.last;
+    }
+
+    return Rect.fromLTRB(minX, minY, maxX, maxY);
+  }
+}
+
+class _StreamParseState {
+  final Map<String, CadLayer> layers;
+  final Map<String, CadBlock> blocks;
+  final List<CadEntity> entities;
+
+  String section = '';
+  bool expectingSectionName = false;
+
+  // Estado de capa en curso
+  bool inLayer = false;
+  String layerName = '0';
+  int layerColor = 7;
+  int layerLw = -3;
+  int layerFlags = 0;
+
+  // Estado de bloque en curso
+  bool inBlock = false;
+  String blockName = '';
+  double blockBaseX = 0.0;
+  double blockBaseY = 0.0;
+  List<CadEntity> blockEntities = [];
+
+  // Estado de entidad en curso
+  String entityType = '';
+  bool inClassicPolyline = false;
+  String entLayer = '0';
+  int entColor = 256;
+  int entLw = -1;
+  double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+  double radius = 0, startAng = 0, endAng = 360;
+  double height = 2.5, rot = 0, scaleX = 1.0, scaleY = 1.0;
+  double ratio = 1.0, startParam = 0.0, endParam = math.pi * 2.0;
+  int flags = 0;
+  String text = '';
+  String insertBlockName = '';
+  final List<double> polyCoords = [];
+  final List<double> polyBulges = [];
+  bool hasBulges = false;
+  double? pendingX;
+
+  _StreamParseState({
+    required this.layers,
+    required this.blocks,
+    required this.entities,
+  });
+
+  void onPair(int code, String val) {
+    if (expectingSectionName) {
+      expectingSectionName = false;
+      if (code == 2) {
+        section = val.toUpperCase();
+      }
+      return;
+    }
+
+    if (code == 0) {
+      final upper = val.toUpperCase();
+      if (upper == 'SECTION') {
+        flushPending();
+        expectingSectionName = true;
+        return;
+      }
+      if (upper == 'ENDSEC') {
+        flushPending();
+        section = '';
+        return;
+      }
+
+      if (section == 'TABLES') {
+        _finishLayer();
+        if (upper == 'LAYER') {
+          inLayer = true;
+          layerName = '0';
+          layerColor = 7;
+          layerLw = -3;
+          layerFlags = 0;
+        }
+        return;
+      }
+
+      if (section == 'BLOCKS') {
+        if (upper == 'BLOCK') {
+          _finishEntity();
+          _finishBlock();
+          inBlock = true;
+          blockName = '';
+          blockBaseX = 0.0;
+          blockBaseY = 0.0;
+          blockEntities = [];
+          return;
+        }
+        if (upper == 'ENDBLK') {
+          _finishEntity();
+          _finishBlock();
+          return;
+        }
+        if (inBlock) {
+          _onEntityStart(upper);
+        }
+        return;
+      }
+
+      if (section == 'ENTITIES') {
+        _onEntityStart(upper);
+        return;
+      }
+      return;
+    }
+
+    // Atributos de sección activa (ignoramos HEADER, CLASSES, OBJECTS, THUMBNAILIMAGE)
+    if (section == 'TABLES' && inLayer) {
+      switch (code) {
         case 2:
-          name = v;
+          layerName = val;
           break;
         case 62:
-          color = int.tryParse(v) ?? 7;
+          layerColor = int.tryParse(val) ?? 7;
           break;
         case 370:
-          lw = int.tryParse(v) ?? -3;
+          layerLw = int.tryParse(val) ?? -3;
           break;
         case 70:
-          flags = int.tryParse(v) ?? 0;
+          layerFlags = int.tryParse(val) ?? 0;
           break;
       }
-      i++;
+    } else if (section == 'BLOCKS' && inBlock && entityType.isEmpty && !inClassicPolyline) {
+      switch (code) {
+        case 2:
+          blockName = val;
+          break;
+        case 10:
+          blockBaseX = double.tryParse(val) ?? 0.0;
+          break;
+        case 20:
+          blockBaseY = double.tryParse(val) ?? 0.0;
+          break;
+      }
+    } else if ((section == 'ENTITIES' || (section == 'BLOCKS' && inBlock)) &&
+        (entityType.isNotEmpty || inClassicPolyline)) {
+      _onEntityAttribute(code, val);
     }
-
-    layers[name] = CadLayer(
-      name: name,
-      aciColor: color.abs(),
-      lineweightRaw: lw,
-      isVisible: color >= 0 && (flags & 1) == 0,
-    );
-    return i;
   }
 
-  static int _parseBlock(
-    List<MapEntry<int, String>> pairs,
-    int start,
-    Map<String, CadBlock> blocks,
-    Map<String, CadLayer> layers,
-  ) {
-    String name = '';
-    double baseX = 0.0, baseY = 0.0;
-    int i = start;
+  void flushPending() {
+    _finishLayer();
+    _finishEntity();
+    _finishBlock();
+  }
 
-    while (i < pairs.length && pairs[i].key != 0) {
-      final c = pairs[i].key;
-      final v = pairs[i].value;
-      if (c == 2) name = v;
-      if (c == 10) baseX = double.tryParse(v) ?? 0.0;
-      if (c == 20) baseY = double.tryParse(v) ?? 0.0;
-      i++;
-    }
+  void _finishLayer() {
+    if (!inLayer) return;
+    layers[layerName] = CadLayer(
+      name: layerName,
+      aciColor: layerColor.abs(),
+      lineweightRaw: layerLw,
+      isVisible: layerColor >= 0 && (layerFlags & 1) == 0,
+    );
+    inLayer = false;
+  }
 
-    final blockEntities = <CadEntity>[];
-    while (i < pairs.length) {
-      if (pairs[i].key == 0 && pairs[i].value == 'ENDBLK') {
-        i++;
-        while (i < pairs.length && pairs[i].key != 0) {
-          i++;
-        }
-        break;
-      }
-      if (pairs[i].key == 0) {
-        final res = _parseEntity(pairs, i, layers);
-        if (res.entity != null) blockEntities.add(res.entity!);
-        i = res.nextIndex;
-      } else {
-        i++;
-      }
-    }
-
-    if (name.isNotEmpty) {
-      blocks[name] = CadBlock(
-        name: name,
-        baseX: baseX,
-        baseY: baseY,
+  void _finishBlock() {
+    if (!inBlock) return;
+    if (blockName.isNotEmpty) {
+      blocks[blockName] = CadBlock(
+        name: blockName,
+        baseX: blockBaseX,
+        baseY: blockBaseY,
         entities: blockEntities,
       );
     }
-    return i;
+    inBlock = false;
+    blockEntities = [];
   }
 
-  static _EntityParseResult _parseEntity(
-    List<MapEntry<int, String>> pairs,
-    int index,
-    Map<String, CadLayer> layers,
-  ) {
-    final type = pairs[index].value.toUpperCase();
-    int i = index + 1;
+  void _onEntityStart(String upper) {
+    if (inClassicPolyline) {
+      if (upper == 'VERTEX') {
+        if (pendingX != null) {
+          polyCoords.add(pendingX!);
+          polyCoords.add(0.0);
+          polyBulges.add(0.0);
+          pendingX = null;
+        }
+        entityType = 'VERTEX';
+        return;
+      } else if (upper == 'SEQEND') {
+        if (pendingX != null) {
+          polyCoords.add(pendingX!);
+          polyCoords.add(0.0);
+          polyBulges.add(0.0);
+          pendingX = null;
+        }
+        _emitPolyline();
+        inClassicPolyline = false;
+        entityType = '';
+        return;
+      } else {
+        // Fin inesperado sin SEQEND
+        _emitPolyline();
+        inClassicPolyline = false;
+      }
+    }
 
-    String layer = '0';
-    int color = 256; // ByLayer
-    int lw = -1; // ByLayer
+    _finishEntity();
 
-    double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-    double radius = 0, startAng = 0, endAng = 360;
-    double height = 2.5, rot = 0, scaleX = 1.0, scaleY = 1.0;
-    double ratio = 1.0, startParam = 0.0, endParam = math.pi * 2.0;
-    int flags = 0;
-    String text = '';
-    String blockName = '';
+    if (upper == 'POLYLINE') {
+      inClassicPolyline = true;
+      entityType = 'POLYLINE';
+      _resetEntityFields();
+      return;
+    }
 
-    final polyPoints = <Offset>[];
-    final polyBulges = <double>[];
-    double? pendingX;
+    entityType = upper;
+    _resetEntityFields();
+  }
 
-    while (i < pairs.length && pairs[i].key != 0) {
-      final c = pairs[i].key;
-      final v = pairs[i].value;
+  void _resetEntityFields() {
+    entLayer = '0';
+    entColor = 256;
+    entLw = -1;
+    x1 = 0;
+    y1 = 0;
+    x2 = 0;
+    y2 = 0;
+    radius = 0;
+    startAng = 0;
+    endAng = 360;
+    height = 2.5;
+    rot = 0;
+    scaleX = 1.0;
+    scaleY = 1.0;
+    ratio = 1.0;
+    startParam = 0.0;
+    endParam = math.pi * 2.0;
+    flags = 0;
+    text = '';
+    insertBlockName = '';
+    polyCoords.clear();
+    polyBulges.clear();
+    hasBulges = false;
+    pendingX = null;
+  }
 
-      switch (c) {
-        case 8:
-          layer = v;
-          layers.putIfAbsent(layer, () => CadLayer(name: layer));
-          break;
-        case 62:
-          color = int.tryParse(v) ?? 256;
-          break;
-        case 370:
-          lw = int.tryParse(v) ?? -1;
-          break;
-        case 10:
-          final val = double.tryParse(v) ?? 0.0;
-          x1 = val;
-          if (type == 'LWPOLYLINE' || type == 'SPLINE') {
-            if (pendingX != null) {
-              polyPoints.add(Offset(pendingX, 0));
-              polyBulges.add(0.0);
-            }
-            pendingX = val;
-          }
-          break;
-        case 20:
-          final val = double.tryParse(v) ?? 0.0;
-          y1 = val;
-          if ((type == 'LWPOLYLINE' || type == 'SPLINE') && pendingX != null) {
-            polyPoints.add(Offset(pendingX, val));
+  void _onEntityAttribute(int code, String val) {
+    if (inClassicPolyline && entityType == 'VERTEX') {
+      if (code == 10) {
+        pendingX = double.tryParse(val) ?? 0.0;
+      } else if (code == 20) {
+        final y = double.tryParse(val) ?? 0.0;
+        polyCoords.add(pendingX ?? 0.0);
+        polyCoords.add(y);
+        polyBulges.add(0.0);
+        pendingX = null;
+      } else if (code == 42 && polyBulges.isNotEmpty) {
+        final b = double.tryParse(val) ?? 0.0;
+        polyBulges[polyBulges.length - 1] = b;
+        if (b.abs() > 1e-5) hasBulges = true;
+      }
+      return;
+    }
+
+    switch (code) {
+      case 8:
+        entLayer = val;
+        layers.putIfAbsent(entLayer, () => CadLayer(name: entLayer));
+        break;
+      case 62:
+        entColor = int.tryParse(val) ?? 256;
+        break;
+      case 370:
+        entLw = int.tryParse(val) ?? -1;
+        break;
+      case 10:
+        final v = double.tryParse(val) ?? 0.0;
+        x1 = v;
+        if (entityType == 'LWPOLYLINE' || entityType == 'SPLINE') {
+          if (pendingX != null) {
+            polyCoords.add(pendingX!);
+            polyCoords.add(0.0);
             polyBulges.add(0.0);
-            pendingX = null;
           }
-          break;
-        case 42:
-          if (type == 'LWPOLYLINE' && polyBulges.isNotEmpty) {
-            polyBulges[polyBulges.length - 1] = double.tryParse(v) ?? 0.0;
-          } else if (type == 'INSERT') {
-            scaleY = double.tryParse(v) ?? 1.0;
-          }
-          break;
-        case 11:
-          x2 = double.tryParse(v) ?? 0.0;
-          break;
-        case 21:
-          y2 = double.tryParse(v) ?? 0.0;
-          break;
-        case 40:
-          radius = double.tryParse(v) ?? 0.0;
-          height = radius > 0 ? radius : 2.5;
-          ratio = radius > 0 ? radius : 1.0;
-          break;
-        case 41:
-          scaleX = double.tryParse(v) ?? 1.0;
-          startParam = scaleX;
-          break;
-        case 50:
-          startAng = double.tryParse(v) ?? 0.0;
-          rot = startAng;
-          break;
-        case 51:
-          endAng = double.tryParse(v) ?? 360.0;
-          break;
-        case 70:
-          flags = int.tryParse(v) ?? 0;
-          break;
-        case 1:
-        case 3:
-          text += v;
-          break;
-        case 2:
-          blockName = v;
-          break;
-      }
-      i++;
-    }
-
-    if (type == 'POLYLINE') {
-      while (i < pairs.length) {
-        if (pairs[i].key == 0 && pairs[i].value == 'SEQEND') {
-          i++;
-          while (i < pairs.length && pairs[i].key != 0) {
-            i++;
-          }
-          break;
+          pendingX = v;
         }
-        if (pairs[i].key == 0 && pairs[i].value == 'VERTEX') {
-          i++;
-          double vx = 0, vy = 0, vb = 0;
-          while (i < pairs.length && pairs[i].key != 0) {
-            if (pairs[i].key == 10) vx = double.tryParse(pairs[i].value) ?? 0;
-            if (pairs[i].key == 20) vy = double.tryParse(pairs[i].value) ?? 0;
-            if (pairs[i].key == 42) vb = double.tryParse(pairs[i].value) ?? 0;
-            i++;
-          }
-          polyPoints.add(Offset(vx, vy));
-          polyBulges.add(vb);
-        } else {
-          i++;
+        break;
+      case 20:
+        final v = double.tryParse(val) ?? 0.0;
+        y1 = v;
+        if ((entityType == 'LWPOLYLINE' || entityType == 'SPLINE') && pendingX != null) {
+          polyCoords.add(pendingX!);
+          polyCoords.add(v);
+          polyBulges.add(0.0);
+          pendingX = null;
         }
-      }
-      return _EntityParseResult(
-        CadPolyline(
-          layerName: layer,
-          aciColor: color,
-          lineweightRaw: lw,
-          points: polyPoints,
-          bulges: polyBulges,
-          isClosed: (flags & 1) == 1,
-        ),
-        i,
-      );
+        break;
+      case 42:
+        if (entityType == 'LWPOLYLINE' && polyBulges.isNotEmpty) {
+          final b = double.tryParse(val) ?? 0.0;
+          polyBulges[polyBulges.length - 1] = b;
+          if (b.abs() > 1e-5) hasBulges = true;
+        } else if (entityType == 'INSERT') {
+          scaleY = double.tryParse(val) ?? 1.0;
+        }
+        break;
+      case 11:
+        x2 = double.tryParse(val) ?? 0.0;
+        break;
+      case 21:
+        y2 = double.tryParse(val) ?? 0.0;
+        break;
+      case 40:
+        radius = double.tryParse(val) ?? 0.0;
+        height = radius > 0 ? radius : 2.5;
+        ratio = radius > 0 ? radius : 1.0;
+        break;
+      case 41:
+        scaleX = double.tryParse(val) ?? 1.0;
+        startParam = scaleX;
+        break;
+      case 50:
+        startAng = double.tryParse(val) ?? 0.0;
+        rot = startAng;
+        break;
+      case 51:
+        endAng = double.tryParse(val) ?? 360.0;
+        break;
+      case 70:
+        flags = int.tryParse(val) ?? 0;
+        break;
+      case 1:
+      case 3:
+        text += val;
+        break;
+      case 2:
+        insertBlockName = val;
+        break;
     }
+  }
 
-    switch (type) {
+  void _addBuiltEntity(CadEntity entity) {
+    if (section == 'BLOCKS' && inBlock) {
+      blockEntities.add(entity);
+    } else if (section == 'ENTITIES') {
+      entities.add(entity);
+    }
+  }
+
+  void _emitPolyline() {
+    if (polyCoords.length < 4) return;
+    _addBuiltEntity(
+      CadPolyline(
+        layerName: entLayer,
+        aciColor: entColor,
+        lineweightRaw: entLw,
+        coords: Float64List.fromList(polyCoords),
+        bulges: hasBulges ? Float64List.fromList(polyBulges) : null,
+        isClosed: (flags & 1) == 1,
+      ),
+    );
+  }
+
+  void _finishEntity() {
+    if (entityType.isEmpty) return;
+
+    switch (entityType) {
       case 'LINE':
-        return _EntityParseResult(
+        _addBuiltEntity(
           CadLine(
-            layerName: layer,
-            aciColor: color,
-            lineweightRaw: lw,
+            layerName: entLayer,
+            aciColor: entColor,
+            lineweightRaw: entLw,
             x1: x1,
             y1: y1,
             x2: x2,
             y2: y2,
           ),
-          i,
         );
+        break;
       case 'LWPOLYLINE':
       case 'SPLINE':
-        return _EntityParseResult(
-          CadPolyline(
-            layerName: layer,
-            aciColor: color,
-            lineweightRaw: lw,
-            points: polyPoints,
-            bulges: polyBulges,
-            isClosed: (flags & 1) == 1,
-          ),
-          i,
-        );
+        _emitPolyline();
+        break;
       case 'CIRCLE':
-        return _EntityParseResult(
-          CadCircle(
-            layerName: layer,
-            aciColor: color,
-            lineweightRaw: lw,
-            cx: x1,
-            cy: y1,
-            radius: radius,
-          ),
-          i,
-        );
+        if (radius > 0) {
+          _addBuiltEntity(
+            CadCircle(
+              layerName: entLayer,
+              aciColor: entColor,
+              lineweightRaw: entLw,
+              cx: x1,
+              cy: y1,
+              radius: radius,
+            ),
+          );
+        }
+        break;
       case 'ARC':
-        return _EntityParseResult(
-          CadArc(
-            layerName: layer,
-            aciColor: color,
-            lineweightRaw: lw,
-            cx: x1,
-            cy: y1,
-            radius: radius,
-            startAngleDeg: startAng,
-            endAngleDeg: endAng,
-          ),
-          i,
-        );
+        if (radius > 0) {
+          _addBuiltEntity(
+            CadArc(
+              layerName: entLayer,
+              aciColor: entColor,
+              lineweightRaw: entLw,
+              cx: x1,
+              cy: y1,
+              radius: radius,
+              startAngleDeg: startAng,
+              endAngleDeg: endAng,
+            ),
+          );
+        }
+        break;
       case 'ELLIPSE':
-        return _EntityParseResult(
+        _addBuiltEntity(
           CadEllipse(
-            layerName: layer,
-            aciColor: color,
-            lineweightRaw: lw,
+            layerName: entLayer,
+            aciColor: entColor,
+            lineweightRaw: entLw,
             cx: x1,
             cy: y1,
             majorX: x2,
@@ -648,91 +868,62 @@ class DxfParser {
             startParam: startParam,
             endParam: endParam,
           ),
-          i,
         );
+        break;
       case 'TEXT':
       case 'MTEXT':
         final cleanText = text
-            .replaceAll(RegExp(r'\\P'), ' ')
+            .replaceAll(r'\P', ' ')
             .replaceAll(RegExp(r'\{\\[^;]+;'), '')
             .replaceAll('}', '')
             .trim();
-        return _EntityParseResult(
-          CadText(
-            layerName: layer,
-            aciColor: color,
-            lineweightRaw: lw,
-            x: x1,
-            y: y1,
-            height: height,
-            text: cleanText,
-            rotationDeg: rot,
-          ),
-          i,
-        );
-      case 'INSERT':
-        return _EntityParseResult(
-          CadInsert(
-            layerName: layer,
-            aciColor: color,
-            lineweightRaw: lw,
-            blockName: blockName,
-            x: x1,
-            y: y1,
-            scaleX: scaleX,
-            scaleY: scaleY,
-            rotationDeg: rot,
-          ),
-          i,
-        );
-      default:
-        return _EntityParseResult(null, i);
-    }
-  }
-
-  static Rect _computeDocumentBounds(
-    List<CadEntity> entities,
-    Map<String, CadBlock> blocks,
-  ) {
-    double minX = double.infinity, minY = double.infinity;
-    double maxX = -double.infinity, maxY = -double.infinity;
-
-    void expand(Rect r) {
-      if (r.isEmpty && r.left == 0 && r.top == 0) return;
-      if (r.left < minX) minX = r.left;
-      if (r.top < minY) minY = r.top;
-      if (r.right > maxX) maxX = r.right;
-      if (r.bottom > maxY) maxY = r.bottom;
-    }
-
-    for (final e in entities) {
-      if (e is CadInsert) {
-        final blk = blocks[e.blockName];
-        if (blk != null) {
-          for (final be in blk.entities) {
-            final br = be.getBounds();
-            expand(Rect.fromLTRB(
-              e.x + (br.left - blk.baseX) * e.scaleX,
-              e.y + (br.top - blk.baseY) * e.scaleY,
-              e.x + (br.right - blk.baseX) * e.scaleX,
-              e.y + (br.bottom - blk.baseY) * e.scaleY,
-            ));
-          }
+        if (cleanText.isNotEmpty) {
+          _addBuiltEntity(
+            CadText(
+              layerName: entLayer,
+              aciColor: entColor,
+              lineweightRaw: entLw,
+              x: x1,
+              y: y1,
+              height: height,
+              text: cleanText,
+              rotationDeg: rot,
+            ),
+          );
         }
-      } else {
-        expand(e.getBounds());
-      }
+        break;
+      case 'INSERT':
+        if (insertBlockName.isNotEmpty) {
+          final blk = blocks[insertBlockName];
+          Rect insertBounds = Rect.fromLTWH(x1 - 1, y1 - 1, 2, 2);
+          if (blk != null) {
+            final lb = blk.localBounds;
+            final maxScale = math.max(scaleX.abs(), scaleY.abs());
+            final maxR = math.max(
+                  math.max((lb.left - blk.baseX).abs(), (lb.right - blk.baseX).abs()),
+                  math.max((lb.top - blk.baseY).abs(), (lb.bottom - blk.baseY).abs()),
+                ) *
+                maxScale;
+            insertBounds = Rect.fromLTRB(x1 - maxR, y1 - maxR, x1 + maxR, y1 + maxR);
+          }
+          _addBuiltEntity(
+            CadInsert(
+              layerName: entLayer,
+              aciColor: entColor,
+              lineweightRaw: entLw,
+              blockName: insertBlockName,
+              x: x1,
+              y: y1,
+              scaleX: scaleX,
+              scaleY: scaleY,
+              rotationDeg: rot,
+              bounds: insertBounds,
+            ),
+          );
+        }
+        break;
     }
 
-    if (!minX.isFinite || !minY.isFinite) {
-      return const Rect.fromLTRB(0, 0, 100, 100);
-    }
-    return Rect.fromLTRB(minX, minY, maxX, maxY);
+    entityType = '';
   }
-}
-
-class _EntityParseResult {
-  final CadEntity? entity;
-  final int nextIndex;
-  const _EntityParseResult(this.entity, this.nextIndex);
 }

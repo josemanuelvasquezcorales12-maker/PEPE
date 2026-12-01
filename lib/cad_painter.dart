@@ -23,7 +23,7 @@ class CadPainter extends CustomPainter {
 
   // Estado interactivo del acotado en curso
   final bool isDimensionMode;
-  final int dimStep; // 0 = esperando P1, 1 = esperando P2, 2 = ubicando línea de cota
+  final int dimStep;
   final Offset? draftP1;
   final Offset? draftP2;
   final Offset? hoverWorldPoint;
@@ -61,12 +61,34 @@ class CadPainter extends CustomPainter {
     final bgPaint = Paint()..color = backgroundColor;
     canvas.drawRect(Offset.zero & size, bgPaint);
 
+    // Rectángulo visible del mundo CAD para recortar entidades fuera de pantalla (Viewport Culling)
+    final double worldLeft = -pan.dx / zoom;
+    final double worldRight = (size.width - pan.dx) / zoom;
+    final double worldTop = pan.dy / zoom;
+    final double worldBottom = (pan.dy - size.height) / zoom;
+    final double pad = (worldRight - worldLeft).abs() * 0.12;
+    final visibleWorldRect = Rect.fromLTRB(
+      math.min(worldLeft, worldRight) - pad,
+      math.min(worldTop, worldBottom) - pad,
+      math.max(worldLeft, worldRight) + pad,
+      math.max(worldTop, worldBottom) + pad,
+    );
+
     canvas.save();
     canvas.translate(pan.dx, pan.dy);
     canvas.scale(zoom, -zoom);
 
     for (final entity in document.entities) {
-      _drawEntity(canvas, entity, parentLayer: null, parentAci: null, parentLw: null);
+      if (!entity.bounds.overlaps(visibleWorldRect)) continue;
+      _drawEntity(
+        canvas,
+        entity,
+        visibleWorldRect: visibleWorldRect,
+        parentLayer: null,
+        parentAci: null,
+        parentLw: null,
+        depth: 0,
+      );
     }
 
     canvas.restore();
@@ -273,10 +295,14 @@ class CadPainter extends CustomPainter {
   void _drawEntity(
     Canvas canvas,
     CadEntity entity, {
+    required Rect visibleWorldRect,
     String? parentLayer,
     int? parentAci,
     int? parentLw,
+    int depth = 0,
   }) {
+    if (depth > 8) return; // Evitar recursión infinita en bloques anidados
+
     final effectiveLayerName =
         (entity.layerName == '0' && parentLayer != null) ? parentLayer : entity.layerName;
     final layer = document.layers[effectiveLayerName];
@@ -323,8 +349,10 @@ class CadPainter extends CustomPainter {
     } else if (entity is CadPolyline) {
       _drawPolyline(canvas, entity, paint);
     } else if (entity is CadCircle) {
+      if (entity.radius * zoom < 0.4) return;
       canvas.drawCircle(Offset(entity.cx, entity.cy), entity.radius, paint);
     } else if (entity is CadArc) {
+      if (entity.radius * zoom < 0.4) return;
       final rect = Rect.fromCircle(
         center: Offset(entity.cx, entity.cy),
         radius: entity.radius,
@@ -340,6 +368,7 @@ class CadPainter extends CustomPainter {
       );
     } else if (entity is CadEllipse) {
       final a = math.sqrt(entity.majorX * entity.majorX + entity.majorY * entity.majorY);
+      if (a * zoom < 0.4) return;
       final b = a * entity.ratio;
       final angle = math.atan2(entity.majorY, entity.majorX);
       canvas.save();
@@ -362,9 +391,11 @@ class CadPainter extends CustomPainter {
           _drawEntity(
             canvas,
             child,
+            visibleWorldRect: visibleWorldRect,
             parentLayer: effectiveLayerName,
             parentAci: resolvedAci,
             parentLw: entity.lineweightRaw,
+            depth: depth + 1,
           );
         }
         canvas.restore();
@@ -373,25 +404,32 @@ class CadPainter extends CustomPainter {
   }
 
   void _drawPolyline(Canvas canvas, CadPolyline poly, Paint paint) {
-    if (poly.points.length < 2) return;
-    final path = Path()..moveTo(poly.points.first.dx, poly.points.first.dy);
+    final int count = poly.vertexCount;
+    if (count < 2) return;
+    final path = Path()..moveTo(poly.coords[0], poly.coords[1]);
 
-    final int count = poly.points.length;
     final int segCount = poly.isClosed ? count : count - 1;
+    final bulges = poly.bulges;
 
     for (int i = 0; i < segCount; i++) {
-      final p1 = poly.points[i];
-      final p2 = poly.points[(i + 1) % count];
-      final bulge = i < poly.bulges.length ? poly.bulges[i] : 0.0;
+      final int idx1 = i * 2;
+      final int idx2 = ((i + 1) % count) * 2;
+      final p1x = poly.coords[idx1];
+      final p1y = poly.coords[idx1 + 1];
+      final p2x = poly.coords[idx2];
+      final p2y = poly.coords[idx2 + 1];
+      final bulge = (bulges != null && i < bulges.length) ? bulges[i] : 0.0;
 
       if (bulge.abs() < 1e-5) {
-        path.lineTo(p2.dx, p2.dy);
+        path.lineTo(p2x, p2y);
       } else {
-        final chord = (p2 - p1).distance;
+        final dx = p2x - p1x;
+        final dy = p2y - p1y;
+        final chord = math.sqrt(dx * dx + dy * dy);
         final theta = 4.0 * math.atan(bulge.abs());
         final radius = chord / (2.0 * math.sin(theta / 2.0));
         path.arcToPoint(
-          p2,
+          Offset(p2x, p2y),
           radius: Radius.circular(radius),
           largeArc: bulge.abs() > 1.0,
           clockwise: bulge < 0,
@@ -406,7 +444,7 @@ class CadPainter extends CustomPainter {
   void _drawText(Canvas canvas, CadText entity, Color color) {
     if (entity.text.isEmpty) return;
     final screenFontSize = entity.height * zoom;
-    if (screenFontSize < 2.5) return;
+    if (screenFontSize < 3.0) return;
 
     canvas.save();
     canvas.translate(entity.x, entity.y);

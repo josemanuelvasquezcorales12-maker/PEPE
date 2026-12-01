@@ -34,7 +34,6 @@ class LinearDimension {
     required this.mode,
   });
 
-  /// Longitud lineal en unidades del dibujo
   double get rawLength {
     switch (mode) {
       case LinearDimMode.aligned:
@@ -46,7 +45,6 @@ class LinearDimension {
     }
   }
 
-  /// Calcula los extremos de la línea de cota en coordenadas del plano CAD
   (Offset, Offset) get dimensionLineEndpoints {
     switch (mode) {
       case LinearDimMode.aligned:
@@ -85,8 +83,12 @@ class LinearDimension {
 }
 
 class CadSnapEngine {
-  /// Extrae todos los puntos finales y puntos medios visibles del documento
-  static List<SnapCandidate> extractCandidates(CadDocument doc) {
+  /// Extrae puntos finales y medios solo de entidades dentro de [searchBounds] para respuesta instantánea en planos grandes
+  static List<SnapCandidate> extractCandidatesInBounds(
+    CadDocument doc,
+    Rect searchBounds, {
+    int maxPoints = 12000,
+  }) {
     final list = <SnapCandidate>[];
 
     void collectFromEntity(
@@ -97,6 +99,8 @@ class CadSnapEngine {
       double scaleY = 1.0,
       double rotRad = 0.0,
     }) {
+      if (list.length >= maxPoints) return;
+
       final effectiveLayer =
           (e.layerName == '0' && parentLayer != null) ? parentLayer : e.layerName;
       final layer = doc.layers[effectiveLayer];
@@ -117,21 +121,23 @@ class CadSnapEngine {
         list.add(SnapCandidate(b, SnapType.endpoint));
         list.add(SnapCandidate(Offset((a.dx + b.dx) / 2, (a.dy + b.dy) / 2), SnapType.midpoint));
       } else if (e is CadPolyline) {
-        if (e.points.isEmpty) return;
-        final pts = e.points.map((p) => transformPt(p.dx, p.dy)).toList();
-        for (int i = 0; i < pts.length; i++) {
-          list.add(SnapCandidate(pts[i], SnapType.endpoint));
-          if (i + 1 < pts.length) {
-            final next = pts[i + 1];
+        final count = e.vertexCount;
+        if (count == 0) return;
+        for (int i = 0; i < count; i++) {
+          if (list.length >= maxPoints) break;
+          final p1 = transformPt(e.coords[i * 2], e.coords[i * 2 + 1]);
+          list.add(SnapCandidate(p1, SnapType.endpoint));
+          if (i + 1 < count) {
+            final p2 = transformPt(e.coords[(i + 1) * 2], e.coords[(i + 1) * 2 + 1]);
             list.add(SnapCandidate(
-              Offset((pts[i].dx + next.dx) / 2, (pts[i].dy + next.dy) / 2),
+              Offset((p1.dx + p2.dx) / 2, (p1.dy + p2.dy) / 2),
               SnapType.midpoint,
             ));
           }
         }
-        if (e.isClosed && pts.length > 2) {
-          final first = pts.first;
-          final last = pts.last;
+        if (e.isClosed && count > 2 && list.length < maxPoints) {
+          final first = transformPt(e.coords[0], e.coords[1]);
+          final last = transformPt(e.coords[(count - 1) * 2], e.coords[(count - 1) * 2 + 1]);
           list.add(SnapCandidate(
             Offset((first.dx + last.dx) / 2, (first.dy + last.dy) / 2),
             SnapType.midpoint,
@@ -140,16 +146,14 @@ class CadSnapEngine {
       } else if (e is CadArc) {
         final sRad = e.startAngleDeg * math.pi / 180.0;
         final eRad = e.endAngleDeg * math.pi / 180.0;
-        final pStart = transformPt(
-          e.cx + e.radius * math.cos(sRad),
-          e.cy + e.radius * math.sin(sRad),
-        );
-        final pEnd = transformPt(
-          e.cx + e.radius * math.cos(eRad),
-          e.cy + e.radius * math.sin(eRad),
-        );
-        list.add(SnapCandidate(pStart, SnapType.endpoint));
-        list.add(SnapCandidate(pEnd, SnapType.endpoint));
+        list.add(SnapCandidate(
+          transformPt(e.cx + e.radius * math.cos(sRad), e.cy + e.radius * math.sin(sRad)),
+          SnapType.endpoint,
+        ));
+        list.add(SnapCandidate(
+          transformPt(e.cx + e.radius * math.cos(eRad), e.cy + e.radius * math.sin(eRad)),
+          SnapType.endpoint,
+        ));
       } else if (e is CadCircle) {
         list.add(SnapCandidate(transformPt(e.cx + e.radius, e.cy), SnapType.endpoint));
         list.add(SnapCandidate(transformPt(e.cx - e.radius, e.cy), SnapType.endpoint));
@@ -160,6 +164,7 @@ class CadSnapEngine {
         if (block != null) {
           final rad = e.rotationDeg * math.pi / 180.0;
           for (final child in block.entities) {
+            if (list.length >= maxPoints) break;
             collectFromEntity(
               child,
               parentLayer: effectiveLayer,
@@ -177,20 +182,29 @@ class CadSnapEngine {
     }
 
     for (final entity in doc.entities) {
+      if (!entity.bounds.overlaps(searchBounds)) continue;
       collectFromEntity(entity);
+      if (list.length >= maxPoints) break;
     }
 
     return list;
   }
 
-  /// Busca el punto de imán más cercano en pantalla dentro de [maxPixelRadius]
   static SnapCandidate? findNearestSnap({
     required Offset screenTouch,
-    required List<SnapCandidate> candidates,
+    required CadDocument document,
     required Offset pan,
     required double zoom,
     double maxPixelRadius = 26.0,
   }) {
+    final worldRadius = maxPixelRadius / zoom;
+    final worldCenter = Offset(
+      (screenTouch.dx - pan.dx) / zoom,
+      (pan.dy - screenTouch.dy) / zoom,
+    );
+    final searchBounds = Rect.fromCircle(center: worldCenter, radius: worldRadius * 1.5);
+    final candidates = extractCandidatesInBounds(document, searchBounds);
+
     SnapCandidate? best;
     double bestDist = maxPixelRadius;
 

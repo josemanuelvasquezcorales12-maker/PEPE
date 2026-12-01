@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
@@ -48,7 +47,6 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
       MethodChannel('lector_chavin/open_file');
 
   CadDocument _doc = CadDocument.sample();
-  List<SnapCandidate> _snapCandidates = [];
   bool _isLoading = false;
   String _loadingLabel = '';
 
@@ -110,7 +108,6 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
   @override
   void initState() {
     super.initState();
-    _rebuildSnaps();
     _setupExternalFileReceiver();
   }
 
@@ -138,10 +135,6 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
         }
       }
     } catch (_) {}
-  }
-
-  void _rebuildSnaps() {
-    _snapCandidates = CadSnapEngine.extractCandidates(_doc);
   }
 
   Offset _screenToWorld(Offset screen) =>
@@ -175,7 +168,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
     if (_osnapEnabled && _dimStep < 2) {
       snap = CadSnapEngine.findNearestSnap(
         screenTouch: adjustedScreen,
-        candidates: _snapCandidates,
+        document: _doc,
         pan: _pan,
         zoom: _zoom,
       );
@@ -252,15 +245,19 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
   }) async {
     try {
       final String lower = name.toLowerCase();
+      final srcFile = File(selectedPath);
+      final int sizeBytes = await srcFile.exists() ? await srcFile.length() : 0;
+      final String sizeMb = (sizeBytes / (1024 * 1024)).toStringAsFixed(1);
+
       if (!mounted) return;
       setState(() {
         _isLoading = true;
         _loadingLabel = lower.endsWith('.dwg')
-            ? 'Decodificando $name en el celular...'
-            : 'Cargando $name...';
+            ? 'Paso 1/2: Decodificando $name ($sizeMb MB)...'
+            : 'Cargando $name ($sizeMb MB)...';
       });
 
-      await Future.delayed(const Duration(milliseconds: 50));
+      await Future.delayed(const Duration(milliseconds: 60));
 
       String targetDxfPath = selectedPath;
       bool isTempFile = false;
@@ -270,24 +267,27 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
         isTempFile = true;
       }
 
-      final file = File(targetDxfPath);
-      String content;
-      try {
-        content = await file.readAsString(encoding: utf8);
-      } catch (_) {
-        content = await file.readAsString(encoding: latin1);
-      }
+      if (!mounted) return;
+      setState(() {
+        _loadingLabel = 'Paso 2/2: Procesando capas, grosores y entidades...';
+      });
 
-      final parsed = DxfParser.parse(content, fileName: name);
+      await Future.delayed(const Duration(milliseconds: 40));
 
-      if (isTempFile && await file.exists()) {
-        await file.delete();
-      }
-      if (deleteSourceAfter) {
-        final srcFile = File(selectedPath);
-        if (await srcFile.exists()) {
-          await srcFile.delete();
+      // Lectura por flujo (Streaming) en Isolate separado para no congelar la pantalla
+      final parsed = await DxfParser.parseFileInBackground(
+        targetDxfPath,
+        fileName: name,
+      );
+
+      if (isTempFile) {
+        final tmpFile = File(targetDxfPath);
+        if (await tmpFile.exists()) {
+          await tmpFile.delete();
         }
+      }
+      if (deleteSourceAfter && await srcFile.exists()) {
+        await srcFile.delete();
       }
 
       if (!mounted) return;
@@ -295,7 +295,6 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
         _doc = parsed;
         _dimensions.clear();
         _cancelCurrentDimStep();
-        _rebuildSnaps();
         _isLoading = false;
       });
       _zoomExtents();
@@ -743,7 +742,6 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                         for (final l in layerList) {
                           l.isVisible = true;
                         }
-                        _rebuildSnaps();
                       });
                       setModalState(() {});
                     },
@@ -785,7 +783,6 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                       onPressed: () {
                         setState(() {
                           layer.isVisible = !layer.isVisible;
-                          _rebuildSnaps();
                         });
                         setModalState(() {});
                       },
@@ -819,7 +816,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
           children: [
             Text(_doc.fileName, style: const TextStyle(fontSize: 15)),
             Text(
-              'Lector para Chavín | LWT: ${_showLineweights ? "ON" : "OFF"} | Cotas: ${_dimensions.length}',
+              'Lector para Chavín | ${_doc.entities.length} obj | LWT: ${_showLineweights ? "ON" : "OFF"}',
               style: const TextStyle(fontSize: 11, color: Colors.white70),
             ),
           ],
@@ -831,7 +828,6 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
             onPressed: () {
               setState(() {
                 _doc = CadDocument.sample();
-                _rebuildSnaps();
               });
               _zoomExtents();
             },
@@ -888,7 +884,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                   _isSingleFingerDimDrag = false;
                   setState(() {
                     final newZoom =
-                        (_baseZoom * details.scale).clamp(0.001, 5000.0);
+                        (_baseZoom * details.scale).clamp(0.0001, 50000.0);
                     final focalDelta =
                         details.localFocalPoint - _baseFocalPoint;
                     _pan = details.localFocalPoint -
