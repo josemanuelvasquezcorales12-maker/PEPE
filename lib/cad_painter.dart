@@ -1,16 +1,422 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'aci_colors.dart';
 import 'dimension_tool.dart';
 import 'dxf_parser.dart';
+import 'vector_font.dart';
+
+/// Instantánea GPU del plano renderizado para mover/hacer zoom a 60-120 FPS sin recalcular geometría
+class CadGpuSnapshot {
+  final ui.Image image;
+  final Offset pan;
+  final double zoom;
+  final Size viewportSize;
+  final double pixelRatio;
+
+  const CadGpuSnapshot({
+    required this.image,
+    required this.pan,
+    required this.zoom,
+    required this.viewportSize,
+    required this.pixelRatio,
+  });
+
+  void dispose() {
+    image.dispose();
+  }
+}
+
+/// Motor de renderizado CAD agrupado por lotes (Color + Grosor) y texto vectorial en GPU.
+class CadBatchRenderer {
+  static void paintDocumentToCanvas(
+    Canvas canvas,
+    Size size, {
+    required CadDocument document,
+    required Color backgroundColor,
+    required Color? overrideTextColor,
+    required bool showLineweights,
+    required bool useCtbMode,
+    required Map<int, double> ctbLineweights,
+    required double lineweightScale,
+    required Offset pan,
+    required double zoom,
+  }) {
+    canvas.drawRect(Offset.zero & size, Paint()..color = backgroundColor);
+
+    final double worldLeft = -pan.dx / zoom;
+    final double worldRight = (size.width - pan.dx) / zoom;
+    final double worldTop = pan.dy / zoom;
+    final double worldBottom = (pan.dy - size.height) / zoom;
+    final double pad = (worldRight - worldLeft).abs() * 0.12;
+    final visibleWorldRect = Rect.fromLTRB(
+      math.min(worldLeft, worldRight) - pad,
+      math.min(worldTop, worldBottom) - pad,
+      math.max(worldLeft, worldRight) + pad,
+      math.max(worldTop, worldBottom) + pad,
+    );
+
+    // Lotes de geometría en coordenadas de pantalla agrupados por (Color + Grosor cuantizado)
+    // Esto reduce 16,000+ llamadas draw() a ~10-25 llamadas totales a la GPU.
+    final Map<int, Path> geometryBatches = {};
+    final Map<int, Color> batchColors = {};
+    final Map<int, double> batchWidths = {};
+
+    // Lotes de texto vectorial agrupados por color
+    final Map<int, Path> textBatches = {};
+    final Map<int, Color> textColors = {};
+
+    Path getGeomBatch(Color color, double strokePx) {
+      final int wBucket = (strokePx * 4.0).round().clamp(4, 48);
+      final int key = (color.value << 6) ^ wBucket;
+      return geometryBatches.putIfAbsent(key, () {
+        batchColors[key] = color;
+        batchWidths[key] = wBucket / 4.0;
+        return Path();
+      });
+    }
+
+    Path getTextBatch(Color color) {
+      final int key = color.value;
+      return textBatches.putIfAbsent(key, () {
+        textColors[key] = color;
+        return Path();
+      });
+    }
+
+    // Transformación afín acumulada en 2D para evitar canvas.save()/restore() miles de veces
+    void collectEntity(
+      CadEntity entity, {
+      required double m00,
+      required double m01,
+      required double m10,
+      required double m11,
+      required double tx,
+      required double ty,
+      required double accumScale,
+      String? parentLayer,
+      int? parentAci,
+      int? parentLw,
+      int depth = 0,
+    }) {
+      if (depth > 8) return;
+
+      final effectiveLayerName =
+          (entity.layerName == '0' && parentLayer != null) ? parentLayer : entity.layerName;
+      final layer = document.layers[effectiveLayerName];
+      if (layer != null && !layer.isVisible) return;
+
+      int resolvedAci = entity.aciColor;
+      if (resolvedAci == 256) {
+        resolvedAci = layer?.aciColor ?? 7;
+      } else if (resolvedAci == 0) {
+        resolvedAci = parentAci ?? layer?.aciColor ?? 7;
+      }
+
+      final Color strokeColor = resolveAciColor(resolvedAci, backgroundColor);
+      final double effectiveZoom = zoom * accumScale;
+
+      // Helper para proyectar punto local -> pantalla
+      double sx(double x, double y) => pan.dx + (m00 * x + m01 * y + tx) * zoom;
+      double sy(double x, double y) => pan.dy - (m10 * x + m11 * y + ty) * zoom;
+
+      if (entity is CadText) {
+        final double fontSizePx = entity.height * effectiveZoom;
+        if (fontSizePx < 2.6) return;
+        final double ox = sx(entity.x, entity.y);
+        final double oy = sy(entity.x, entity.y);
+        // Culling rápido de texto fuera de pantalla
+        final double estW = entity.text.length * fontSizePx + 20.0;
+        if (ox + estW < -40 || ox - estW > size.width + 40 || oy + estW < -40 || oy - estW > size.height + 40) {
+          return;
+        }
+
+        final Color finalTextColor = overrideTextColor ?? strokeColor;
+        final double blockRot = math.atan2(m10, m00);
+        final double totalRot = blockRot + entity.rotationDeg * math.pi / 180.0;
+        final path = getTextBatch(finalTextColor);
+        CadVectorFont.addTextToPath(
+          path,
+          text: entity.text,
+          originX: ox,
+          originY: oy,
+          fontSizePx: fontSizePx.clamp(2.6, 180.0),
+          rotationRad: totalRot,
+        );
+        return;
+      }
+
+      if (entity is CadInsert) {
+        final block = document.blocks[entity.blockName];
+        if (block == null) return;
+
+        final double bx = entity.scaleX.abs() < 1e-6 ? 1.0 : entity.scaleX;
+        final double by = entity.scaleY.abs() < 1e-6 ? 1.0 : entity.scaleY;
+        final double rad = entity.rotationDeg * math.pi / 180.0;
+        final double c = math.cos(rad);
+        final double s = math.sin(rad);
+
+        // Matriz local del bloque: T(x,y) * R(rad) * S(bx,by) * T(-baseX, -baseY)
+        final double l00 = c * bx;
+        final double l01 = -s * by;
+        final double l10 = s * bx;
+        final double l11 = c * by;
+        final double ltx = entity.x - (l00 * block.baseX + l01 * block.baseY);
+        final double lty = entity.y - (l10 * block.baseX + l11 * block.baseY);
+
+        // Componer con matriz padre
+        final double nm00 = m00 * l00 + m01 * l10;
+        final double nm01 = m00 * l01 + m01 * l11;
+        final double nm10 = m10 * l00 + m11 * l10;
+        final double nm11 = m10 * l01 + m11 * l11;
+        final double ntx = m00 * ltx + m01 * lty + tx;
+        final double nty = m10 * ltx + m11 * lty + ty;
+        final double nScale = accumScale * math.max(bx.abs(), by.abs());
+
+        for (final child in block.entities) {
+          collectEntity(
+            child,
+            m00: nm00,
+            m01: nm01,
+            m10: nm10,
+            m11: nm11,
+            tx: ntx,
+            ty: nty,
+            accumScale: nScale,
+            parentLayer: effectiveLayerName,
+            parentAci: resolvedAci,
+            parentLw: entity.lineweightRaw,
+            depth: depth + 1,
+          );
+        }
+        return;
+      }
+
+      // Grosor en píxeles reales de pantalla (100% independiente de la escala del bloque)
+      double strokePx;
+      if (!showLineweights) {
+        strokePx = 1.0;
+      } else {
+        double mm;
+        if (useCtbMode) {
+          mm = ctbLineweights[resolvedAci.abs()] ?? 0.20;
+        } else {
+          int rawLw = entity.lineweightRaw;
+          if (rawLw == -1) {
+            rawLw = layer?.lineweightRaw ?? -3;
+          } else if (rawLw == -2) {
+            rawLw = parentLw ?? layer?.lineweightRaw ?? -3;
+          }
+          mm = rawLw >= 0 ? (rawLw / 100.0) : 0.25;
+        }
+        strokePx = (mm * 4.2 * lineweightScale).clamp(1.0, 12.0);
+      }
+
+      final path = getGeomBatch(strokeColor, strokePx);
+
+      if (entity is CadLine) {
+        final x1 = sx(entity.x1, entity.y1);
+        final y1 = sy(entity.x1, entity.y1);
+        final x2 = sx(entity.x2, entity.y2);
+        final y2 = sy(entity.x2, entity.y2);
+        if ((x2 - x1).abs() + (y2 - y1).abs() < 0.35) return;
+        path.moveTo(x1, y1);
+        path.lineTo(x2, y2);
+      } else if (entity is CadPolyline) {
+        final int count = entity.vertexCount;
+        if (count < 2) return;
+        final double startX = sx(entity.coords[0], entity.coords[1]);
+        final double startY = sy(entity.coords[0], entity.coords[1]);
+        path.moveTo(startX, startY);
+
+        final int segCount = entity.isClosed ? count : count - 1;
+        final bulges = entity.bulges;
+        for (int i = 0; i < segCount; i++) {
+          final int idx1 = i * 2;
+          final int idx2 = ((i + 1) % count) * 2;
+          final lx1 = entity.coords[idx1];
+          final ly1 = entity.coords[idx1 + 1];
+          final lx2 = entity.coords[idx2];
+          final ly2 = entity.coords[idx2 + 1];
+          final bulge = (bulges != null && i < bulges.length) ? bulges[i] : 0.0;
+
+          if (bulge.abs() < 1e-5) {
+            path.lineTo(sx(lx2, ly2), sy(lx2, ly2));
+          } else {
+            // Teselación rápida del arco bulge para compatibilidad con escalas de bloque no uniformes
+            final dx = lx2 - lx1;
+            final dy = ly2 - ly1;
+            final chord = math.sqrt(dx * dx + dy * dy);
+            if (chord < 1e-6) continue;
+            final theta = 4.0 * math.atan(bulge);
+            final radius = chord / (2.0 * math.sin(theta.abs() / 2.0));
+            final midX = (lx1 + lx2) / 2.0;
+            final midY = (ly1 + ly2) / 2.0;
+            final sagittaDist = radius * math.cos(theta / 2.0);
+            final sign = bulge >= 0 ? 1.0 : -1.0;
+            final cx = midX - (dy / chord) * sagittaDist * sign;
+            final cy = midY + (dx / chord) * sagittaDist * sign;
+            final a1 = math.atan2(ly1 - cy, lx1 - cx);
+            const int steps = 8;
+            for (int st = 1; st <= steps; st++) {
+              final ang = a1 + theta * (st / steps);
+              path.lineTo(
+                sx(cx + radius * math.cos(ang), cy + radius * math.sin(ang)),
+                sy(cx + radius * math.cos(ang), cy + radius * math.sin(ang)),
+              );
+            }
+          }
+        }
+      } else if (entity is CadCircle) {
+        final double rPx = entity.radius * effectiveZoom;
+        if (rPx < 0.5) return;
+        final int segs = rPx < 8 ? 12 : (rPx < 30 ? 20 : 32);
+        for (int i = 0; i <= segs; i++) {
+          final ang = (2.0 * math.pi * i) / segs;
+          final px = sx(entity.cx + entity.radius * math.cos(ang), entity.cy + entity.radius * math.sin(ang));
+          final py = sy(entity.cx + entity.radius * math.cos(ang), entity.cy + entity.radius * math.sin(ang));
+          if (i == 0) {
+            path.moveTo(px, py);
+          } else {
+            path.lineTo(px, py);
+          }
+        }
+      } else if (entity is CadArc) {
+        final double rPx = entity.radius * effectiveZoom;
+        if (rPx < 0.5) return;
+        double sweep = entity.endAngleDeg - entity.startAngleDeg;
+        if (sweep <= 0) sweep += 360.0;
+        final int segs = math.max(6, ((sweep / 360.0) * (rPx < 15 ? 16 : 28)).round());
+        final startRad = entity.startAngleDeg * math.pi / 180.0;
+        final sweepRad = sweep * math.pi / 180.0;
+        for (int i = 0; i <= segs; i++) {
+          final ang = startRad + sweepRad * (i / segs);
+          final px = sx(entity.cx + entity.radius * math.cos(ang), entity.cy + entity.radius * math.sin(ang));
+          final py = sy(entity.cx + entity.radius * math.cos(ang), entity.cy + entity.radius * math.sin(ang));
+          if (i == 0) {
+            path.moveTo(px, py);
+          } else {
+            path.lineTo(px, py);
+          }
+        }
+      } else if (entity is CadEllipse) {
+        final a = math.sqrt(entity.majorX * entity.majorX + entity.majorY * entity.majorY);
+        if (a * effectiveZoom < 0.5) return;
+        final b = a * entity.ratio;
+        final rot = math.atan2(entity.majorY, entity.majorX);
+        final cosR = math.cos(rot);
+        final sinR = math.sin(rot);
+        const int segs = 24;
+        for (int i = 0; i <= segs; i++) {
+          final t = (2.0 * math.pi * i) / segs;
+          final ex = a * math.cos(t);
+          final ey = b * math.sin(t);
+          final wx = entity.cx + ex * cosR - ey * sinR;
+          final wy = entity.cy + ex * sinR + ey * cosR;
+          if (i == 0) {
+            path.moveTo(sx(wx, wy), sy(wx, wy));
+          } else {
+            path.lineTo(sx(wx, wy), sy(wx, wy));
+          }
+        }
+      }
+    }
+
+    for (final entity in document.entities) {
+      if (!entity.bounds.overlaps(visibleWorldRect)) continue;
+      collectEntity(
+        entity,
+        m00: 1.0,
+        m01: 0.0,
+        m10: 0.0,
+        m11: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+        accumScale: 1.0,
+        depth: 0,
+      );
+    }
+
+    // Dibujar todos los lotes de geometría en la GPU (solo ~10-25 drawPath en total)
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..isAntiAlias = true;
+
+    geometryBatches.forEach((key, path) {
+      paint.color = batchColors[key]!;
+      paint.strokeWidth = batchWidths[key]!;
+      canvas.drawPath(path, paint);
+    });
+
+    // Dibujar todos los textos vectoriales en la GPU (1 drawPath por color)
+    paint.strokeWidth = 1.15;
+    textBatches.forEach((key, path) {
+      paint.color = textColors[key]!;
+      canvas.drawPath(path, paint);
+    });
+  }
+
+  /// Genera una instantánea GPU (ui.Image) del plano actual para paneo/zoom a 60-120 FPS
+  static Future<CadGpuSnapshot?> renderSnapshot({
+    required Size viewportSize,
+    required double pixelRatio,
+    required CadDocument document,
+    required Color backgroundColor,
+    required Color? overrideTextColor,
+    required bool showLineweights,
+    required bool useCtbMode,
+    required Map<int, double> ctbLineweights,
+    required double lineweightScale,
+    required Offset pan,
+    required double zoom,
+  }) async {
+    if (viewportSize.isEmpty) return null;
+    final double pr = pixelRatio.clamp(1.0, 2.0);
+    final int imgW = math.max(1, (viewportSize.width * pr).round());
+    final int imgH = math.max(1, (viewportSize.height * pr).round());
+
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    canvas.scale(pr, pr);
+
+    paintDocumentToCanvas(
+      canvas,
+      viewportSize,
+      document: document,
+      backgroundColor: backgroundColor,
+      overrideTextColor: overrideTextColor,
+      showLineweights: showLineweights,
+      useCtbMode: useCtbMode,
+      ctbLineweights: ctbLineweights,
+      lineweightScale: lineweightScale,
+      pan: pan,
+      zoom: zoom,
+    );
+
+    final picture = recorder.endRecording();
+    final image = await picture.toImage(imgW, imgH);
+    picture.dispose();
+
+    return CadGpuSnapshot(
+      image: image,
+      pan: pan,
+      zoom: zoom,
+      viewportSize: viewportSize,
+      pixelRatio: pr,
+    );
+  }
+}
 
 class CadPainter extends CustomPainter {
   final CadDocument document;
+  final CadGpuSnapshot? gpuSnapshot;
   final Color backgroundColor;
-  final Color? overrideTextColor; // Color global para todos los textos (sueltos, bloques y atributos)
+  final Color? overrideTextColor;
   final bool showLineweights;
   final bool useCtbMode;
-  final Map<int, double> ctbLineweights; // ACI -> mm
+  final Map<int, double> ctbLineweights;
   final double lineweightScale;
   final Offset pan;
   final double zoom;
@@ -33,6 +439,7 @@ class CadPainter extends CustomPainter {
 
   CadPainter({
     required this.document,
+    required this.gpuSnapshot,
     required this.backgroundColor,
     this.overrideTextColor,
     required this.showLineweights,
@@ -60,42 +467,41 @@ class CadPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final bgPaint = Paint()..color = backgroundColor;
-    canvas.drawRect(Offset.zero & size, bgPaint);
+    if (gpuSnapshot != null) {
+      // Fondo sólido + transformación de la textura GPU en 1 sola llamada (60-120 FPS garantizados)
+      canvas.drawRect(Offset.zero & size, Paint()..color = backgroundColor);
+      final snap = gpuSnapshot!;
+      final double scaleRatio = zoom / snap.zoom;
+      final double dx = pan.dx - snap.pan.dx * scaleRatio;
+      final double dy = pan.dy - snap.pan.dy * scaleRatio;
 
-    final double worldLeft = -pan.dx / zoom;
-    final double worldRight = (size.width - pan.dx) / zoom;
-    final double worldTop = pan.dy / zoom;
-    final double worldBottom = (pan.dy - size.height) / zoom;
-    final double pad = (worldRight - worldLeft).abs() * 0.12;
-    final visibleWorldRect = Rect.fromLTRB(
-      math.min(worldLeft, worldRight) - pad,
-      math.min(worldTop, worldBottom) - pad,
-      math.max(worldLeft, worldRight) + pad,
-      math.max(worldTop, worldBottom) + pad,
-    );
-
-    canvas.save();
-    canvas.translate(pan.dx, pan.dy);
-    canvas.scale(zoom, -zoom);
-
-    for (final entity in document.entities) {
-      if (!entity.bounds.overlaps(visibleWorldRect)) continue;
-      _drawEntity(
+      canvas.save();
+      canvas.translate(dx, dy);
+      canvas.scale(scaleRatio / snap.pixelRatio, scaleRatio / snap.pixelRatio);
+      canvas.drawImage(
+        snap.image,
+        Offset.zero,
+        Paint()..filterQuality = FilterQuality.low,
+      );
+      canvas.restore();
+    } else {
+      // Respaldo inmediato antes de que esté lista la primera instantánea GPU
+      CadBatchRenderer.paintDocumentToCanvas(
         canvas,
-        entity,
-        visibleWorldRect: visibleWorldRect,
-        parentLayer: null,
-        parentAci: null,
-        parentLw: null,
-        accumScaleX: 1.0,
-        accumScaleY: 1.0,
-        depth: 0,
+        size,
+        document: document,
+        backgroundColor: backgroundColor,
+        overrideTextColor: overrideTextColor,
+        showLineweights: showLineweights,
+        useCtbMode: useCtbMode,
+        ctbLineweights: ctbLineweights,
+        lineweightScale: lineweightScale,
+        pan: pan,
+        zoom: zoom,
       );
     }
 
-    canvas.restore();
-
+    // Las cotas y guías OSNAP siempre se dibujan encima en tiempo real con total nitidez
     for (final dim in dimensions) {
       _drawLinearDimension(canvas, dim, isPreview: false);
     }
@@ -294,218 +700,6 @@ class CadPainter extends CustomPainter {
         }
       }
     }
-  }
-
-  void _drawEntity(
-    Canvas canvas,
-    CadEntity entity, {
-    required Rect visibleWorldRect,
-    String? parentLayer,
-    int? parentAci,
-    int? parentLw,
-    double accumScaleX = 1.0,
-    double accumScaleY = 1.0,
-    int depth = 0,
-  }) {
-    if (depth > 8) return;
-
-    final effectiveLayerName =
-        (entity.layerName == '0' && parentLayer != null) ? parentLayer : entity.layerName;
-    final layer = document.layers[effectiveLayerName];
-    if (layer != null && !layer.isVisible) return;
-
-    int resolvedAci = entity.aciColor;
-    if (resolvedAci == 256) {
-      resolvedAci = layer?.aciColor ?? 7;
-    } else if (resolvedAci == 0) {
-      resolvedAci = parentAci ?? layer?.aciColor ?? 7;
-    }
-
-    final Color strokeColor = resolveAciColor(resolvedAci, backgroundColor);
-
-    // Escala total acumulada (bloques y bloques anidados) para normalizar grosores y textos
-    final double absBlockScale = math.max(accumScaleX.abs(), accumScaleY.abs());
-    final double safeBlockScale = absBlockScale < 1e-6 ? 1.0 : absBlockScale;
-    final double effectiveZoom = zoom * safeBlockScale;
-
-    if (entity is CadText) {
-      final Color finalTextColor = overrideTextColor ?? strokeColor;
-      _drawText(
-        canvas,
-        entity,
-        finalTextColor,
-        accumScaleX: accumScaleX,
-        accumScaleY: accumScaleY,
-        effectiveZoom: effectiveZoom,
-      );
-      return;
-    }
-
-    // Cálculo de grosor normalizado: independiente de la escala del bloque
-    double strokeWidthLocal;
-    if (!showLineweights) {
-      // Modo mínimo uniforme (1 px real en pantalla para todo el plano y todos los bloques)
-      strokeWidthLocal = 1.0 / effectiveZoom;
-    } else {
-      double mm;
-      if (useCtbMode) {
-        mm = ctbLineweights[resolvedAci.abs()] ?? 0.20;
-      } else {
-        int rawLw = entity.lineweightRaw;
-        if (rawLw == -1) {
-          rawLw = layer?.lineweightRaw ?? -3;
-        } else if (rawLw == -2) {
-          rawLw = parentLw ?? layer?.lineweightRaw ?? -3;
-        }
-        mm = rawLw >= 0 ? (rawLw / 100.0) : 0.25;
-      }
-      // Limitamos el grosor máximo en pantalla para evitar que un trazo tape detalles
-      final double pixelWidth = (mm * 4.2 * lineweightScale).clamp(1.0, 12.0);
-      strokeWidthLocal = pixelWidth / effectiveZoom;
-    }
-
-    final paint = Paint()
-      ..color = strokeColor
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeWidthLocal
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round;
-
-    if (entity is CadLine) {
-      canvas.drawLine(Offset(entity.x1, entity.y1), Offset(entity.x2, entity.y2), paint);
-    } else if (entity is CadPolyline) {
-      _drawPolyline(canvas, entity, paint);
-    } else if (entity is CadCircle) {
-      if (entity.radius * effectiveZoom < 0.4) return;
-      canvas.drawCircle(Offset(entity.cx, entity.cy), entity.radius, paint);
-    } else if (entity is CadArc) {
-      if (entity.radius * effectiveZoom < 0.4) return;
-      final rect = Rect.fromCircle(
-        center: Offset(entity.cx, entity.cy),
-        radius: entity.radius,
-      );
-      double sweep = entity.endAngleDeg - entity.startAngleDeg;
-      if (sweep <= 0) sweep += 360.0;
-      canvas.drawArc(
-        rect,
-        entity.startAngleDeg * math.pi / 180.0,
-        sweep * math.pi / 180.0,
-        false,
-        paint,
-      );
-    } else if (entity is CadEllipse) {
-      final a = math.sqrt(entity.majorX * entity.majorX + entity.majorY * entity.majorY);
-      if (a * effectiveZoom < 0.4) return;
-      final b = a * entity.ratio;
-      final angle = math.atan2(entity.majorY, entity.majorX);
-      canvas.save();
-      canvas.translate(entity.cx, entity.cy);
-      canvas.rotate(angle);
-      canvas.drawOval(Rect.fromCenter(center: Offset.zero, width: a * 2, height: b * 2), paint);
-      canvas.restore();
-    } else if (entity is CadInsert) {
-      final block = document.blocks[entity.blockName];
-      if (block != null) {
-        final double sx = entity.scaleX.abs() < 1e-6 ? 1.0 : entity.scaleX;
-        final double sy = entity.scaleY.abs() < 1e-6 ? 1.0 : entity.scaleY;
-
-        canvas.save();
-        canvas.translate(entity.x, entity.y);
-        canvas.rotate(entity.rotationDeg * math.pi / 180.0);
-        canvas.scale(sx, sy);
-        canvas.translate(-block.baseX, -block.baseY);
-
-        for (final child in block.entities) {
-          _drawEntity(
-            canvas,
-            child,
-            visibleWorldRect: visibleWorldRect,
-            parentLayer: effectiveLayerName,
-            parentAci: resolvedAci,
-            parentLw: entity.lineweightRaw,
-            accumScaleX: accumScaleX * sx,
-            accumScaleY: accumScaleY * sy,
-            depth: depth + 1,
-          );
-        }
-        canvas.restore();
-      }
-    }
-  }
-
-  void _drawPolyline(Canvas canvas, CadPolyline poly, Paint paint) {
-    final int count = poly.vertexCount;
-    if (count < 2) return;
-    final path = Path()..moveTo(poly.coords[0], poly.coords[1]);
-
-    final int segCount = poly.isClosed ? count : count - 1;
-    final bulges = poly.bulges;
-
-    for (int i = 0; i < segCount; i++) {
-      final int idx1 = i * 2;
-      final int idx2 = ((i + 1) % count) * 2;
-      final p1x = poly.coords[idx1];
-      final p1y = poly.coords[idx1 + 1];
-      final p2x = poly.coords[idx2];
-      final p2y = poly.coords[idx2 + 1];
-      final bulge = (bulges != null && i < bulges.length) ? bulges[i] : 0.0;
-
-      if (bulge.abs() < 1e-5) {
-        path.lineTo(p2x, p2y);
-      } else {
-        final dx = p2x - p1x;
-        final dy = p2y - p1y;
-        final chord = math.sqrt(dx * dx + dy * dy);
-        final theta = 4.0 * math.atan(bulge.abs());
-        final radius = chord / (2.0 * math.sin(theta / 2.0));
-        path.arcToPoint(
-          Offset(p2x, p2y),
-          radius: Radius.circular(radius),
-          largeArc: bulge.abs() > 1.0,
-          clockwise: bulge < 0,
-        );
-      }
-    }
-
-    if (poly.isClosed) path.close();
-    canvas.drawPath(path, paint);
-  }
-
-  void _drawText(
-    Canvas canvas,
-    CadText entity,
-    Color color, {
-    required double accumScaleX,
-    required double accumScaleY,
-    required double effectiveZoom,
-  }) {
-    if (entity.text.isEmpty) return;
-    final screenFontSize = entity.height * effectiveZoom;
-    if (screenFontSize < 3.0) return;
-
-    final double safeSx = accumScaleX.abs() < 1e-6 ? 1.0 : accumScaleX;
-    final double safeSy = accumScaleY.abs() < 1e-6 ? 1.0 : accumScaleY;
-
-    canvas.save();
-    canvas.translate(entity.x, entity.y);
-    canvas.rotate(entity.rotationDeg * math.pi / 180.0);
-    // Cancela exactamente el zoom y la escala/espejo del bloque para que el texto sea siempre nítido y legible
-    canvas.scale(1.0 / (zoom * safeSx), -1.0 / (zoom * safeSy));
-
-    final textPainter = TextPainter(
-      text: TextSpan(
-        text: entity.text,
-        style: TextStyle(
-          color: color,
-          fontSize: screenFontSize.clamp(4.0, 220.0),
-          fontFamily: 'monospace',
-        ),
-      ),
-      textDirection: TextDirection.ltr,
-    )..layout();
-
-    textPainter.paint(canvas, Offset(0, -textPainter.height));
-    canvas.restore();
   }
 
   @override
