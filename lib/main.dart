@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
@@ -8,6 +9,7 @@ import 'cad_painter.dart';
 import 'dimension_tool.dart';
 import 'dwg_native.dart';
 import 'dxf_parser.dart';
+import 'recent_plans.dart';
 import 'splash_screen.dart';
 
 void main() {
@@ -59,6 +61,13 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
       MethodChannel('lector_chavin/open_file');
 
   CadDocument _doc = CadDocument.sample();
+  CadGpuSnapshot? _gpuSnapshot;
+  Timer? _snapshotDebounce;
+  int _snapshotTicket = 0;
+
+  // Historial de planos recientes
+  List<RecentPlanEntry> _recentPlans = [];
+
   bool _isLoading = false;
   String _loadingLabel = '';
   bool _isFullscreen = false;
@@ -76,15 +85,15 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
 
   // Tabla CTB editable por color ACI (mm)
   final Map<int, double> _ctbWeights = {
-    1: 0.13, // Rojo
-    2: 0.20, // Amarillo
-    3: 0.25, // Verde
-    4: 0.35, // Cian
-    5: 0.50, // Azul
-    6: 0.70, // Magenta
-    7: 0.30, // Blanco / Negro
-    8: 0.15, // Gris oscuro
-    9: 0.18, // Gris claro
+    1: 0.13,
+    2: 0.20,
+    3: 0.25,
+    4: 0.35,
+    5: 0.50,
+    6: 0.70,
+    7: 0.30,
+    8: 0.15,
+    9: 0.18,
   };
 
   // Estado del acotado lineal (solo longitudes)
@@ -98,7 +107,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
   ];
   bool _isDimensionMode = false;
   LinearDimMode _activeDimMode = LinearDimMode.aligned;
-  int _dimStep = 0; // 0 = P1, 1 = P2, 2 = Posición cota
+  int _dimStep = 0;
   Offset? _draftP1;
   Offset? _draftP2;
   Offset? _hoverWorldPoint;
@@ -124,7 +133,66 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
   @override
   void initState() {
     super.initState();
+    _loadRecentPlans();
     _setupExternalFileReceiver();
+  }
+
+  @override
+  void dispose() {
+    _snapshotDebounce?.cancel();
+    _gpuSnapshot?.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadRecentPlans() async {
+    final list = await RecentPlansManager.loadAll();
+    if (!mounted) return;
+    setState(() {
+      _recentPlans = list;
+    });
+  }
+
+  /// Regenera la textura GPU nítida para la vista actual (con debounce opcional para gestos)
+  void _scheduleGpuRefresh({bool immediate = false}) {
+    _snapshotDebounce?.cancel();
+    if (immediate) {
+      _rebuildGpuSnapshot();
+    } else {
+      _snapshotDebounce = Timer(const Duration(milliseconds: 90), () {
+        _rebuildGpuSnapshot();
+      });
+    }
+  }
+
+  Future<void> _rebuildGpuSnapshot() async {
+    if (!mounted || _viewportSize.isEmpty) return;
+    final int ticket = ++_snapshotTicket;
+    final double dpr = MediaQuery.maybeOf(context)?.devicePixelRatio ?? 1.5;
+
+    final snap = await CadBatchRenderer.renderSnapshot(
+      viewportSize: _viewportSize,
+      pixelRatio: dpr,
+      document: _doc,
+      backgroundColor: _backgroundColor,
+      overrideTextColor: _overrideTextColor,
+      showLineweights: _showLineweights,
+      useCtbMode: _useCtbMode,
+      ctbLineweights: _ctbWeights,
+      lineweightScale: _lineweightScale,
+      pan: _pan,
+      zoom: _zoom,
+    );
+
+    if (!mounted || ticket != _snapshotTicket) {
+      snap?.dispose();
+      return;
+    }
+
+    final old = _gpuSnapshot;
+    setState(() {
+      _gpuSnapshot = snap;
+    });
+    old?.dispose();
   }
 
   Future<void> _setupExternalFileReceiver() async {
@@ -176,6 +244,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
         _viewportSize.height / 2.0 + centerY * _zoom,
       );
     });
+    _scheduleGpuRefresh(immediate: true);
   }
 
   void _updateHoverTarget(Offset localScreenPos) {
@@ -262,7 +331,10 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
     try {
       final String lower = name.toLowerCase();
       final srcFile = File(selectedPath);
-      final int sizeBytes = await srcFile.exists() ? await srcFile.length() : 0;
+      if (!await srcFile.exists()) {
+        throw Exception('El archivo ya no existe en el dispositivo.');
+      }
+      final int sizeBytes = await srcFile.length();
       final String sizeMb = (sizeBytes / (1024 * 1024)).toStringAsFixed(1);
 
       if (!mounted) return;
@@ -295,6 +367,12 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
         fileName: name,
       );
 
+      // Guardar en historial de recientes ANTES de limpiar el archivo temporal de WhatsApp
+      final updatedRecents = await RecentPlansManager.recordOpenedPlan(
+        sourcePath: selectedPath,
+        fileName: name,
+      );
+
       if (isTempFile) {
         final tmpFile = File(targetDxfPath);
         if (await tmpFile.exists()) {
@@ -306,14 +384,17 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
       }
 
       if (!mounted) return;
+      final oldSnap = _gpuSnapshot;
       setState(() {
         _doc = parsed;
+        _recentPlans = updatedRecents;
+        _gpuSnapshot = null;
         _dimensions.clear();
-        // Cada plano nuevo abre siempre al grosor mínimo uniforme
         _showLineweights = false;
         _cancelCurrentDimStep();
         _isLoading = false;
       });
+      oldSnap?.dispose();
       _zoomExtents();
     } catch (e) {
       if (!mounted) return;
@@ -336,6 +417,195 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
         decoration: BoxDecoration(
           color: Colors.white24,
           borderRadius: BorderRadius.circular(2),
+        ),
+      ),
+    );
+  }
+
+  void _openRecentPlansSheet() async {
+    await _loadRecentPlans();
+    if (!mounted) return;
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.58,
+          maxChildSize: 0.88,
+          minChildSize: 0.35,
+          builder: (_, scrollCtrl) => Column(
+            children: [
+              const SizedBox(height: 10),
+              _buildSheetHandle(),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 0, 12, 8),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Planos Recientes (${_recentPlans.length}/${RecentPlansManager.maxEntries})',
+                          style: const TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        const Text(
+                          'Se guardan automáticamente al abrir desde WhatsApp o carpetas',
+                          style: TextStyle(fontSize: 11.5, color: Colors.white60),
+                        ),
+                      ],
+                    ),
+                    if (_recentPlans.isNotEmpty)
+                      TextButton(
+                        onPressed: () async {
+                          await RecentPlansManager.clearAll();
+                          setState(() => _recentPlans = []);
+                          setModalState(() {});
+                        },
+                        child: const Text(
+                          'Limpiar',
+                          style: TextStyle(color: Colors.redAccent),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: _recentPlans.isEmpty
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(28),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.history,
+                                size: 44,
+                                color: Colors.white24,
+                              ),
+                              const SizedBox(height: 12),
+                              const Text(
+                                'Aún no hay planos recientes',
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              const Text(
+                                'Cada archivo .dwg o .dxf que abras quedará guardado aquí para volver a abrirlo con un toque.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: Colors.white60,
+                                ),
+                              ),
+                              const SizedBox(height: 16),
+                              FilledButton.icon(
+                                onPressed: () {
+                                  Navigator.pop(ctx);
+                                  _openCadFile();
+                                },
+                                icon: const Icon(Icons.folder_open, size: 18),
+                                label: const Text('Abrir un plano ahora'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    : ListView.separated(
+                        controller: scrollCtrl,
+                        itemCount: _recentPlans.length,
+                        separatorBuilder: (_, __) =>
+                            const Divider(height: 1, indent: 68),
+                        itemBuilder: (_, idx) {
+                          final entry = _recentPlans[idx];
+                          final isCurrent = _doc.fileName == entry.name;
+                          return ListTile(
+                            leading: Container(
+                              width: 40,
+                              height: 40,
+                              decoration: BoxDecoration(
+                                color: isCurrent
+                                    ? Colors.tealAccent.withOpacity(0.18)
+                                    : const Color(0xFF212832),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: isCurrent
+                                      ? Colors.tealAccent
+                                      : Colors.white12,
+                                ),
+                              ),
+                              alignment: Alignment.center,
+                              child: Text(
+                                entry.extensionLabel,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                  color: isCurrent
+                                      ? Colors.tealAccent
+                                      : Colors.white70,
+                                ),
+                              ),
+                            ),
+                            title: Text(
+                              entry.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: isCurrent
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: isCurrent
+                                    ? Colors.tealAccent
+                                    : Colors.white,
+                              ),
+                            ),
+                            subtitle: Text(
+                              '${entry.formattedSize} · ${entry.formattedDate}${isCurrent ? " · Abierto" : ""}',
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                color: Colors.white60,
+                              ),
+                            ),
+                            trailing: IconButton(
+                              tooltip: 'Quitar del historial',
+                              icon: const Icon(
+                                Icons.delete_outline,
+                                size: 20,
+                                color: Colors.white54,
+                              ),
+                              onPressed: () async {
+                                final updated =
+                                    await RecentPlansManager.removeEntry(
+                                        entry.id);
+                                setState(() => _recentPlans = updated);
+                                setModalState(() {});
+                              },
+                            ),
+                            onTap: _isLoading
+                                ? null
+                                : () {
+                                    Navigator.pop(ctx);
+                                    _loadCadFromPath(
+                                      entry.storedPath,
+                                      entry.name,
+                                      deleteSourceAfter: false,
+                                    );
+                                  },
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -383,6 +653,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                       onPressed: () {
                         setState(() => _overrideTextColor = null);
                         setModalState(() {});
+                        _scheduleGpuRefresh(immediate: true);
                       },
                     ),
                 ],
@@ -402,6 +673,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                     onTap: () {
                       setState(() => _overrideTextColor = null);
                       setModalState(() {});
+                      _scheduleGpuRefresh(immediate: true);
                     },
                     child: Container(
                       padding: const EdgeInsets.symmetric(
@@ -438,6 +710,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                           g = p.value.green;
                           b = p.value.blue;
                         });
+                        _scheduleGpuRefresh(immediate: true);
                       },
                       child: Container(
                         padding: const EdgeInsets.symmetric(
@@ -499,6 +772,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                         final c = Color.fromARGB(255, r, g, b);
                         setState(() => _overrideTextColor = c);
                         setModalState(() {});
+                        _scheduleGpuRefresh();
                       },
                     ),
                   ),
@@ -519,6 +793,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                         final c = Color.fromARGB(255, r, g, b);
                         setState(() => _overrideTextColor = c);
                         setModalState(() {});
+                        _scheduleGpuRefresh();
                       },
                     ),
                   ),
@@ -539,6 +814,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                         final c = Color.fromARGB(255, r, g, b);
                         setState(() => _overrideTextColor = c);
                         setModalState(() {});
+                        _scheduleGpuRefresh();
                       },
                     ),
                   ),
@@ -734,6 +1010,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                         g = p.value.green;
                         b = p.value.blue;
                       });
+                      _scheduleGpuRefresh(immediate: true);
                     },
                     child: Container(
                       padding: const EdgeInsets.symmetric(
@@ -779,6 +1056,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                         final c = Color.fromARGB(255, r, g, b);
                         setState(() => _backgroundColor = c);
                         setModalState(() {});
+                        _scheduleGpuRefresh();
                       },
                     ),
                   ),
@@ -799,6 +1077,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                         final c = Color.fromARGB(255, r, g, b);
                         setState(() => _backgroundColor = c);
                         setModalState(() {});
+                        _scheduleGpuRefresh();
                       },
                     ),
                   ),
@@ -819,6 +1098,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                         final c = Color.fromARGB(255, r, g, b);
                         setState(() => _backgroundColor = c);
                         setModalState(() {});
+                        _scheduleGpuRefresh();
                       },
                     ),
                   ),
@@ -876,6 +1156,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                 onChanged: (v) {
                   setState(() => _showLineweights = v);
                   setModalState(() {});
+                  _scheduleGpuRefresh(immediate: true);
                 },
               ),
               ListTile(
@@ -893,6 +1174,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                       if (!_showLineweights) _showLineweights = true;
                     });
                     setModalState(() {});
+                    _scheduleGpuRefresh();
                   },
                 ),
               ),
@@ -908,6 +1190,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                 onSelectionChanged: (sel) {
                   setState(() => _useCtbMode = sel.first);
                   setModalState(() {});
+                  _scheduleGpuRefresh(immediate: true);
                 },
               ),
               const SizedBox(height: 12),
@@ -957,6 +1240,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                         if (val != null) {
                           setState(() => _ctbWeights[aci] = val);
                           setModalState(() {});
+                          _scheduleGpuRefresh(immediate: true);
                         }
                       },
                     ),
@@ -1004,6 +1288,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                         }
                       });
                       setModalState(() {});
+                      _scheduleGpuRefresh(immediate: true);
                     },
                     child: const Text('Encender todas'),
                   ),
@@ -1045,6 +1330,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                           layer.isVisible = !layer.isVisible;
                         });
                         setModalState(() {});
+                        _scheduleGpuRefresh(immediate: true);
                       },
                     ),
                   );
@@ -1088,26 +1374,51 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                     ),
                   ),
                   Text(
-                    'Lector para Chavín · ${_doc.entities.length} obj · ${_showLineweights ? (_useCtbMode ? "CTB ${_lineweightScale.toStringAsFixed(1)}x" : "LWT ${_lineweightScale.toStringAsFixed(1)}x") : "Grosor mínimo"}',
+                    'Lector para Chavín · GPU · ${_doc.entities.length} obj · ${_showLineweights ? (_useCtbMode ? "CTB ${_lineweightScale.toStringAsFixed(1)}x" : "LWT ${_lineweightScale.toStringAsFixed(1)}x") : "Grosor mínimo"}',
                     style: const TextStyle(fontSize: 11, color: Colors.white60),
                   ),
                 ],
               ),
               actions: [
                 IconButton(
-                  tooltip: 'Pantalla completa',
-                  icon: const Icon(Icons.fullscreen, size: 22),
-                  onPressed: () => setState(() => _isFullscreen = true),
+                  tooltip: 'Planos recientes',
+                  icon: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      const Icon(Icons.history, size: 22),
+                      if (_recentPlans.isNotEmpty)
+                        Positioned(
+                          right: -4,
+                          top: -3,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 4, vertical: 1),
+                            decoration: BoxDecoration(
+                              color: Colors.tealAccent,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              '${_recentPlans.length}',
+                              style: const TextStyle(
+                                fontSize: 9,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.black,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  onPressed: _isLoading ? null : _openRecentPlansSheet,
                 ),
                 IconButton(
-                  tooltip: 'Cargar plano demo',
-                  icon: const Icon(Icons.architecture, size: 21),
+                  tooltip: 'Pantalla completa',
+                  icon: const Icon(Icons.fullscreen, size: 22),
                   onPressed: () {
-                    setState(() {
-                      _doc = CadDocument.sample();
-                      _showLineweights = false;
-                    });
-                    _zoomExtents();
+                    setState(() => _isFullscreen = true);
+                    WidgetsBinding.instance.addPostFrameCallback(
+                      (_) => _scheduleGpuRefresh(immediate: true),
+                    );
                   },
                 ),
                 IconButton(
@@ -1121,12 +1432,20 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
         children: [
           LayoutBuilder(
             builder: (context, constraints) {
-              _viewportSize = Size(constraints.maxWidth, constraints.maxHeight);
+              final newSize = Size(constraints.maxWidth, constraints.maxHeight);
+              final bool sizeChanged = newSize != _viewportSize;
+              _viewportSize = newSize;
+
               if (!_initialFitDone && !_viewportSize.isEmpty) {
                 _initialFitDone = true;
                 WidgetsBinding.instance
                     .addPostFrameCallback((_) => _zoomExtents());
+              } else if (sizeChanged && !_viewportSize.isEmpty) {
+                WidgetsBinding.instance.addPostFrameCallback(
+                  (_) => _scheduleGpuRefresh(immediate: true),
+                );
               }
+
               return GestureDetector(
                 onDoubleTap: _isDimensionMode ? null : _zoomExtents,
                 onTapUp: _isDimensionMode
@@ -1146,6 +1465,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                     return;
                   }
                   _isSingleFingerDimDrag = false;
+                  _snapshotDebounce?.cancel();
                   _baseZoom = _zoom;
                   _baseFocalPoint = details.localFocalPoint;
                   _basePan = _pan;
@@ -1177,12 +1497,15 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                     setState(() {
                       _commitCurrentDimPoint();
                     });
+                    return;
                   }
+                  _scheduleGpuRefresh();
                 },
                 child: CustomPaint(
                   size: _viewportSize,
                   painter: CadPainter(
                     document: _doc,
+                    gpuSnapshot: _gpuSnapshot,
                     backgroundColor: _backgroundColor,
                     overrideTextColor: _overrideTextColor,
                     showLineweights: _showLineweights,
@@ -1208,7 +1531,6 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
               );
             },
           ),
-          // Indicadores flotantes discretos cuando hay filtros activos
           if (!_isDimensionMode &&
               !_isFullscreen &&
               (_overrideTextColor != null || _showLineweights))
@@ -1223,7 +1545,10 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                       label: 'Texto unificado',
                       dotColor: _overrideTextColor!,
                       onTap: _openTextColorPicker,
-                      onClear: () => setState(() => _overrideTextColor = null),
+                      onClear: () {
+                        setState(() => _overrideTextColor = null);
+                        _scheduleGpuRefresh(immediate: true);
+                      },
                     ),
                   if (_showLineweights)
                     _StatusPill(
@@ -1232,12 +1557,14 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                           : 'LWT ${_lineweightScale.toStringAsFixed(1)}x',
                       dotColor: Colors.tealAccent,
                       onTap: _openLineweightSettings,
-                      onClear: () => setState(() => _showLineweights = false),
+                      onClear: () {
+                        setState(() => _showLineweights = false);
+                        _scheduleGpuRefresh(immediate: true);
+                      },
                     ),
                 ],
               ),
             ),
-          // Botón flotante para salir de pantalla completa
           if (_isFullscreen)
             Positioned(
               top: MediaQuery.of(context).padding.top + 10,
@@ -1248,7 +1575,12 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                 elevation: 4,
                 child: InkWell(
                   borderRadius: BorderRadius.circular(24),
-                  onTap: () => setState(() => _isFullscreen = false),
+                  onTap: () {
+                    setState(() => _isFullscreen = false);
+                    WidgetsBinding.instance.addPostFrameCallback(
+                      (_) => _scheduleGpuRefresh(immediate: true),
+                    );
+                  },
                   child: const Padding(
                     padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                     child: Row(
@@ -1446,8 +1778,11 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                           icon: Icons.line_weight,
                           label: _showLineweights ? 'LWT: ON' : 'LWT: OFF',
                           active: _showLineweights,
-                          onTap: () => setState(
-                              () => _showLineweights = !_showLineweights),
+                          onTap: () {
+                            setState(
+                                () => _showLineweights = !_showLineweights);
+                            _scheduleGpuRefresh(immediate: true);
+                          },
                           onLongPress: _openLineweightSettings,
                         ),
                         _BottomAction(
