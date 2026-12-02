@@ -6,7 +6,7 @@ import 'dimension_tool.dart';
 import 'dxf_parser.dart';
 import 'vector_font.dart';
 
-/// Instantánea GPU con margen extendido (overscan) para mover y hacer zoom sin bordes cortados
+/// Instantánea GPU con margen extendido (overscan) usada SOLO mientras el usuario mueve o hace zoom
 class CadGpuSnapshot {
   final ui.Image image;
   final Offset pan;
@@ -31,7 +31,31 @@ class CadGpuSnapshot {
   }
 }
 
-/// Motor de renderizado CAD agrupado por lotes (Color + Grosor), rellenos SOLID y texto vectorial nítido.
+class _SolidTextItem {
+  final String text;
+  final double ox;
+  final double oy;
+  final double fontSizePx;
+  final double rotationRad;
+  final Color color;
+  final int hAlignMode;
+  final int vAlignMode;
+
+  const _SolidTextItem({
+    required this.text,
+    required this.ox,
+    required this.oy,
+    required this.fontSizePx,
+    required this.rotationRad,
+    required this.color,
+    required this.hAlignMode,
+    required this.vAlignMode,
+  });
+}
+
+/// Motor de renderizado CAD híbrido:
+/// - En reposo (al soltar el dedo): vectores puros a resolución nativa + tipografía sólida nítida.
+/// - En movimiento (arrastre/zoom): textura GPU a 60-120 FPS sin tirones.
 class CadBatchRenderer {
   static bool _isDashedLinetype(String lt) {
     if (lt.isEmpty || lt == 'CONTINUOUS' || lt == 'BYLAYER' || lt == 'BYBLOCK') {
@@ -91,6 +115,7 @@ class CadBatchRenderer {
     required double lineweightScale,
     required Offset pan,
     required double zoom,
+    bool useSolidText = true,
   }) {
     canvas.drawRect(Offset.zero & size, Paint()..color = backgroundColor);
 
@@ -116,6 +141,8 @@ class CadBatchRenderer {
     final Map<int, Path> textBatches = {};
     final Map<int, Color> textColors = {};
     final Map<int, double> textWidths = {};
+
+    final List<_SolidTextItem> solidTexts = [];
 
     Path getFillBatch(Color color) {
       final int key = color.value;
@@ -200,7 +227,7 @@ class CadBatchRenderer {
 
       if (entity is CadText) {
         final double fontSizePx = entity.height * effectiveZoom;
-        if (fontSizePx < 2.4) return;
+        if (fontSizePx < 2.6) return;
         final double ox = sx(entity.x, entity.y);
         final double oy = sy(entity.x, entity.y);
         final double estW = entity.text.length * fontSizePx + 30.0;
@@ -214,18 +241,35 @@ class CadBatchRenderer {
         final Color finalTextColor = overrideTextColor ?? strokeColor;
         final double blockRot = math.atan2(m10, m00);
         final double totalRot = blockRot + entity.rotationDeg * math.pi / 180.0;
-        final double clampedSize = fontSizePx.clamp(2.4, 180.0);
-        final path = getTextBatch(finalTextColor, clampedSize);
-        CadVectorFont.addTextToPath(
-          path,
-          text: entity.text,
-          originX: ox,
-          originY: oy,
-          fontSizePx: clampedSize,
-          rotationRad: totalRot,
-          hAlignMode: entity.hAlignMode,
-          vAlignMode: entity.vAlignMode,
-        );
+        final double clampedSize = fontSizePx.clamp(2.6, 180.0);
+
+        // En vista nítida (reposo), usar tipografía sólida real para textos legibles (>= 4.5 px)
+        if (useSolidText && clampedSize >= 4.5 && solidTexts.length < 450) {
+          solidTexts.add(
+            _SolidTextItem(
+              text: entity.text,
+              ox: ox,
+              oy: oy,
+              fontSizePx: clampedSize,
+              rotationRad: totalRot,
+              color: finalTextColor,
+              hAlignMode: entity.hAlignMode,
+              vAlignMode: entity.vAlignMode,
+            ),
+          );
+        } else {
+          final path = getTextBatch(finalTextColor, clampedSize);
+          CadVectorFont.addTextToPath(
+            path,
+            text: entity.text,
+            originX: ox,
+            originY: oy,
+            fontSizePx: clampedSize,
+            rotationRad: totalRot,
+            hAlignMode: entity.hAlignMode,
+            vAlignMode: entity.vAlignMode,
+          );
+        }
         return;
       }
 
@@ -292,9 +336,9 @@ class CadBatchRenderer {
 
       double strokePx;
       if (!showLineweights) {
-        strokePx = 1.0;
+        strokePx = 0.85;
         if (entity is CadPolyline && entity.constWidth > 0) {
-          final double gwPx = (entity.constWidth * effectiveZoom).clamp(1.0, 3.2);
+          final double gwPx = (entity.constWidth * effectiveZoom).clamp(0.85, 3.0);
           strokePx = math.max(strokePx, gwPx);
         }
       } else {
@@ -310,9 +354,9 @@ class CadBatchRenderer {
           }
           mm = rawLw >= 0 ? (rawLw / 100.0) : 0.25;
         }
-        strokePx = (mm * 4.2 * lineweightScale).clamp(1.0, 12.0);
+        strokePx = (mm * 4.2 * lineweightScale).clamp(0.85, 12.0);
         if (entity is CadPolyline && entity.constWidth > 0) {
-          final double gwPx = (entity.constWidth * effectiveZoom).clamp(1.0, 10.0);
+          final double gwPx = (entity.constWidth * effectiveZoom).clamp(0.85, 10.0);
           strokePx = math.max(strokePx, gwPx);
         }
       }
@@ -447,6 +491,7 @@ class CadBatchRenderer {
       );
     }
 
+    // 1. Rellenos SOLID
     final fillPaint = Paint()
       ..style = PaintingStyle.fill
       ..isAntiAlias = true;
@@ -455,6 +500,7 @@ class CadBatchRenderer {
       canvas.drawPath(path, fillPaint);
     });
 
+    // 2. Geometría vectorial nítida
     final strokePaint = Paint()
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
@@ -466,15 +512,60 @@ class CadBatchRenderer {
       canvas.drawPath(path, strokePaint);
     });
 
+    // 3. Textos vectoriales (solo para textos muy pequeños o durante captura GPU)
     textBatches.forEach((key, path) {
       strokePaint.color = textColors[key]!;
       strokePaint.strokeWidth = textWidths[key]!;
       canvas.drawPath(path, strokePaint);
     });
+
+    // 4. Textos sólidos de alta nitidez (tipografía limpia tipo visor profesional)
+    for (final item in solidTexts) {
+      final TextAlign align = item.hAlignMode == 1
+          ? TextAlign.center
+          : (item.hAlignMode == 2 ? TextAlign.right : TextAlign.left);
+
+      final tp = TextPainter(
+        text: TextSpan(
+          text: item.text,
+          style: TextStyle(
+            color: item.color,
+            fontSize: item.fontSizePx * 1.12,
+            height: 1.15,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+        textAlign: align,
+        textDirection: TextDirection.ltr,
+      )..layout();
+
+      double dx = 0.0;
+      if (item.hAlignMode == 1) {
+        dx = -tp.width / 2.0;
+      } else if (item.hAlignMode == 2) {
+        dx = -tp.width;
+      }
+
+      double dy;
+      if (item.vAlignMode == 2) {
+        dy = 0.0; // Top
+      } else if (item.vAlignMode == 1) {
+        dy = -tp.height / 2.0; // Middle
+      } else {
+        dy = -tp.height * 0.88; // Baseline / Bottom
+      }
+
+      canvas.save();
+      canvas.translate(item.ox, item.oy);
+      if (item.rotationRad.abs() > 1e-4) {
+        canvas.rotate(-item.rotationRad);
+      }
+      tp.paint(canvas, Offset(dx, dy));
+      canvas.restore();
+    }
   }
 
-  /// Genera una instantánea GPU extendida (35% de margen extra por cada lado)
-  /// para que el paneo y zoom sean completamente continuos sin cortes negros.
+  /// Genera la instantánea GPU extendida (35% margen) para mover/hacer zoom sin tirones
   static Future<CadGpuSnapshot?> renderSnapshot({
     required Size viewportSize,
     required double pixelRatio,
@@ -489,7 +580,7 @@ class CadBatchRenderer {
     required double zoom,
   }) async {
     if (viewportSize.isEmpty) return null;
-    final double pr = pixelRatio.clamp(1.0, 1.5);
+    final double pr = pixelRatio.clamp(1.0, 2.0);
     final double padX = viewportSize.width * 0.35;
     final double padY = viewportSize.height * 0.35;
     final Size snapSize = Size(
@@ -515,6 +606,7 @@ class CadBatchRenderer {
       lineweightScale: lineweightScale,
       pan: Offset(pan.dx + padX, pan.dy + padY),
       zoom: zoom,
+      useSolidText: false, // En captura de movimiento priorizamos velocidad pura
     );
 
     final picture = recorder.endRecording();
@@ -536,6 +628,7 @@ class CadBatchRenderer {
 class CadPainter extends CustomPainter {
   final CadDocument document;
   final CadGpuSnapshot? gpuSnapshot;
+  final bool isInteracting;
   final Color backgroundColor;
   final Color? overrideTextColor;
   final bool showLineweights;
@@ -562,6 +655,7 @@ class CadPainter extends CustomPainter {
   CadPainter({
     required this.document,
     required this.gpuSnapshot,
+    required this.isInteracting,
     required this.backgroundColor,
     this.overrideTextColor,
     required this.showLineweights,
@@ -589,7 +683,8 @@ class CadPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (gpuSnapshot != null) {
+    if (isInteracting && gpuSnapshot != null) {
+      // MIENTRAS MUEVES O HACES ZOOM: textura GPU a 60-120 FPS sin tirones
       canvas.drawRect(Offset.zero & size, Paint()..color = backgroundColor);
       final snap = gpuSnapshot!;
       final double scaleRatio = zoom / snap.zoom;
@@ -602,10 +697,11 @@ class CadPainter extends CustomPainter {
       canvas.drawImage(
         snap.image,
         Offset.zero,
-        Paint()..filterQuality = FilterQuality.medium,
+        Paint()..filterQuality = FilterQuality.low,
       );
       canvas.restore();
     } else {
+      // AL SOLTAR EL DEDO: vectores puros a resolución nativa + textos sólidos nítidos
       CadBatchRenderer.paintDocumentToCanvas(
         canvas,
         size,
@@ -618,6 +714,7 @@ class CadPainter extends CustomPainter {
         lineweightScale: lineweightScale,
         pan: pan,
         zoom: zoom,
+        useSolidText: true,
       );
     }
 

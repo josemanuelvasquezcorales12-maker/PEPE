@@ -62,6 +62,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
 
   CadDocument _doc = CadDocument.sample();
   CadGpuSnapshot? _gpuSnapshot;
+  bool _isInteracting = false;
   Timer? _snapshotDebounce;
   int _snapshotTicket = 0;
 
@@ -1466,6 +1467,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                   }
                   _isSingleFingerDimDrag = false;
                   _snapshotDebounce?.cancel();
+                  setState(() => _isInteracting = true);
                   _baseZoom = _zoom;
                   _baseFocalPoint = details.localFocalPoint;
                   _basePan = _pan;
@@ -1499,6 +1501,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                     });
                     return;
                   }
+                  setState(() => _isInteracting = false);
                   _scheduleGpuRefresh();
                 },
                 child: CustomPaint(
@@ -1506,6 +1509,7 @@ class _CadViewerScreenState extends State<CadViewerScreen> {
                   painter: CadPainter(
                     document: _doc,
                     gpuSnapshot: _gpuSnapshot,
+                    isInteracting: _isInteracting,
                     backgroundColor: _backgroundColor,
                     overrideTextColor: _overrideTextColor,
                     showLineweights: _showLineweights,
